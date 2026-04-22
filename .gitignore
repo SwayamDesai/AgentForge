@@ -1,0 +1,55 @@
+# Environment
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+env/
+
+# UV
+.uv/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+*.xml
+
+# Type checking
+.mypy_cache/
+.ruff_cache/
+
+# IDE
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+
+# Data (Docker volumes — never commit)
+data/postgres/
+data/qdrant/
+data/redis/
+data/rabbitmq/
+
+# Workspace (agents write here)
+workspace/*
+!workspace/.gitkeep
+
+# Benchmark results (generated)
+benchmarks/results/*.json
+
+# Misc
+.DS_Store
+Thumbs.db
+*.log
