@@ -53,3 +53,5 @@ benchmarks/results/*.json
 .DS_Store
 Thumbs.db
 *.log
+PROJECT_PROMPT.md
+.claude/
