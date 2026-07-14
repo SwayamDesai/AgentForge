@@ -10,13 +10,13 @@ Request Logging — every request logged with structlog (method, path, status, l
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import time
 from typing import Any
 
 import structlog
 from fastapi import Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
@@ -25,6 +25,25 @@ logger = structlog.get_logger(__name__)
 _RATE_LIMIT_WINDOW = 60        # seconds
 _RATE_LIMIT_MAX_REQUESTS = 60  # requests per window per IP
 _IDEMPOTENCY_TTL = 86400       # 24 hours
+
+
+class LocalOnlyMiddleware(BaseHTTPMiddleware):
+    """Reject non-loopback clients while host command execution is enabled.
+
+    Forwarded headers are intentionally ignored; this prototype is not safe to
+    publish behind a reverse proxy until authenticated, containerized execution
+    exists.
+    """
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        host = request.client.host if request.client else ""
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = host == "testclient"
+        if not is_loopback:
+            return JSONResponse(status_code=403, content={"detail": "Local access only"})
+        return await call_next(request)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -111,6 +130,10 @@ class IdempotencyMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.method != "POST":
+            return await call_next(request)
+        # Approval decisions are security transitions, not replayable business
+        # responses. The approval store itself enforces one decision/consume.
+        if "/approvals/" in request.url.path:
             return await call_next(request)
 
         idem_key = request.headers.get("Idempotency-Key")

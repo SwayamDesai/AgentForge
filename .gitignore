@@ -41,10 +41,15 @@ data/postgres/
 data/qdrant/
 data/redis/
 data/rabbitmq/
+data/approval-signing.key
+data.pre-relocation-*/
 
-# Workspace (agents write here)
-workspace/*
-!workspace/.gitkeep
+# Workspace (agents create and write this at runtime)
+workspace/
+
+# User-selected repositories (local inputs, never project source)
+repositories/*
+!repositories/.gitkeep
 
 # Benchmark results (generated)
 benchmarks/results/*.json

@@ -1,0 +1,30 @@
+name: RAG evaluation integrity
+
+on:
+  pull_request:
+    paths:
+      - "benchmarks/rag/**"
+      - "scripts/*rag_suite.py"
+      - "src/rag/evaluation*.py"
+      - "tests/test_rag_evaluation*.py"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run python scripts/prepare_rag_suite.py benchmarks/rag/suites/python_v1.json
+      - run: uv run python scripts/build_python_rag_suite.py
+      - run: git diff --exit-code -- benchmarks/rag/suites/python_v1.json
+      - run: uv run pytest tests/test_rag_evaluation.py tests/test_rag_evaluation_suite.py
+      - run: uvx ruff check src/rag/evaluation.py src/rag/evaluation_suite.py scripts/build_python_rag_suite.py scripts/prepare_rag_suite.py scripts/evaluate_rag_suite.py tests/test_rag_evaluation.py tests/test_rag_evaluation_suite.py

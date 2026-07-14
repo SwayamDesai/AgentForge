@@ -1,6 +1,6 @@
 """RAG (Retrieval-Augmented Generation) pipeline for code-aware context retrieval."""
 
-from src.rag.ingestion import CodeIngestionPipeline
 from src.rag.retriever import RAGRetriever
+from src.rag.repository_index import RepositoryIndexingPipeline
 
-__all__ = ["CodeIngestionPipeline", "RAGRetriever"]
+__all__ = ["RAGRetriever", "RepositoryIndexingPipeline"]

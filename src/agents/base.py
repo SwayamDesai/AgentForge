@@ -3,20 +3,15 @@
 from __future__ import annotations
 
 from typing import Any
+import hashlib
+import json
 
 import structlog
 
 from src.core.models import AgentType, LLMResponse, RAGContext, Task, ToolResult
+from src.core.model_routing import ModelRole
 from src.core.llm import LLMProvider
 from src.rag.retriever import RAGRetriever
-
-# ToolRegistry and MCPClientManager are both accepted (duck-typed).
-# Import ToolRegistry for backward compatibility; MCPClientManager is optional.
-try:
-    from src.tools.registry import ToolRegistry as _ToolRegistry
-except ImportError:
-    _ToolRegistry = object  # type: ignore[misc,assignment]
-
 
 class BaseAgent:
     """Base class for all agents. Implements the core agent loop with tool calling.
@@ -32,7 +27,7 @@ class BaseAgent:
         self,
         agent_type: AgentType,
         llm_provider: LLMProvider,
-        tool_registry: Any,   # ToolRegistry | MCPClientManager
+        tool_registry: Any,  # Tool provider protocol (registry or task-scoped MCP)
         rag_retriever: RAGRetriever,
         model_preference: str = "local",
     ) -> None:
@@ -86,7 +81,16 @@ class BaseAgent:
 
         try:
             # 1. RAG context
-            rag_context = await self.rag.retrieve(task.description)
+            agentforge = task.metadata.get("_agentforge", {})
+            if agentforge.get("workspace_mode") == "repository":
+                selection = agentforge.get("repository", {})
+                rag_context = await self.rag.retrieve(
+                    task.description,
+                    repository_id=selection.get("repository_id"),
+                    revision=selection.get("base_revision"),
+                )
+            else:
+                rag_context = await self.rag.retrieve(task.description)
 
             # 2. Initial messages
             messages = self._build_messages(task, rag_context)
@@ -96,6 +100,7 @@ class BaseAgent:
 
             # 4. Agent loop
             iterations = 0
+            repeated_denials: dict[str, int] = {}
             while iterations < self.max_tool_iterations:
                 iterations += 1
                 self.logger.debug(
@@ -105,8 +110,22 @@ class BaseAgent:
                 )
 
                 response: LLMResponse = await self.llm.generate(
-                    messages, tool_schemas, self.model_preference,
+                    messages,
+                    tool_schemas,
+                    self.model_preference,
                     span_name=self.agent_type.value,
+                    role=self._model_role(task),
+                    task_id=str(task.task_id),
+                    repository_id=(
+                        task.metadata.get("_agentforge", {})
+                        .get("repository", {})
+                        .get("repository_id")
+                    ),
+                    revision=(
+                        task.metadata.get("_agentforge", {})
+                        .get("repository", {})
+                        .get("base_revision")
+                    ),
                 )
                 self.total_cost += response.cost_usd
 
@@ -126,7 +145,7 @@ class BaseAgent:
                     self.logger.info(
                         "tool_call",
                         tool=tool_call.tool_name,
-                        args=tool_call.arguments,
+                        argument_names=sorted(tool_call.arguments),
                     )
                     result = await effective_tools.execute(
                         tool_call.tool_name, tool_call.arguments
@@ -137,6 +156,33 @@ class BaseAgent:
                         success=result.success,
                     )
                     tool_results.append(result)
+                    governance = result.metadata.get("governance", {})
+                    if governance.get("error_code") in {
+                        "unauthorized", "invalid_arguments", "policy_denied",
+                        "approval_required", "secret_detected",
+                    }:
+                        safe_args = {
+                            key: value for key, value in tool_call.arguments.items()
+                            if key != "idempotency_key"
+                        }
+                        identity = hashlib.sha256(
+                            json.dumps(
+                                [tool_call.tool_name, safe_args], sort_keys=True,
+                                separators=(",", ":"), default=str,
+                            ).encode()
+                        ).hexdigest()
+                        repeated_denials[identity] = repeated_denials.get(identity, 0) + 1
+                        if repeated_denials[identity] >= 2:
+                            self.logger.warning(
+                                "repeated_policy_denial_stopped",
+                                tool=tool_call.tool_name,
+                                task_id=str(task.task_id),
+                            )
+                            return {
+                                "error": "Agent repeated the same policy-denied action",
+                                "agent": self.agent_type.value,
+                                "iterations": iterations,
+                            }
 
                 # Append assistant + tool results to the conversation
                 messages = self._append_tool_interaction(
@@ -144,9 +190,7 @@ class BaseAgent:
                 )
 
             # Exhausted iterations without a final answer
-            self.logger.warning(
-                "max_iterations_reached", task_id=str(task.task_id)
-            )
+            self.logger.warning("max_iterations_reached", task_id=str(task.task_id))
             return {"error": "Max tool iterations reached", "iterations": iterations}
 
         except Exception as exc:
@@ -157,6 +201,19 @@ class BaseAgent:
                 exc_info=True,
             )
             return {"error": str(exc)}
+
+    def _model_role(self, task: Task) -> ModelRole:
+        if self.agent_type == AgentType.CODING:
+            return (
+                ModelRole.REPAIR
+                if task.metadata.get("is_retry")
+                else ModelRole.CODING
+            )
+        return {
+            AgentType.REVIEW: ModelRole.REVIEW,
+            AgentType.SECURITY: ModelRole.SECURITY,
+            AgentType.DOCUMENTATION: ModelRole.SUMMARIZATION,
+        }.get(self.agent_type, ModelRole.GENERAL)
 
     # ------------------------------------------------------------------
     # Message helpers
@@ -180,15 +237,34 @@ class BaseAgent:
 
         user_content_parts: list[str] = []
 
-        # Episodic memory — inject past experiences if available
-        episodic_context = task.metadata.get("episodic_context", "") if task.metadata else ""
+        # Legacy episodic context remains accepted for older callers.
+        episodic_context = (
+            task.metadata.get("episodic_context", "") if task.metadata else ""
+        )
         if episodic_context:
             user_content_parts.append(episodic_context)
 
-        if context_block:
+        memory_context = (
+            task.metadata.get("memory_context", "") if task.metadata else ""
+        )
+        if memory_context:
+            user_content_parts.append(memory_context)
+
+        repository_summary = (
+            task.metadata.get("_agentforge", {}).get("repository_summary")
+            if task.metadata
+            else None
+        )
+        if repository_summary:
+            import json
+
             user_content_parts.append(
-                "## Existing Code Context\n" + context_block
+                "## Deterministic Repository Map\n"
+                + json.dumps(repository_summary, indent=2)[:12_000]
             )
+
+        if context_block:
+            user_content_parts.append("## Existing Code Context\n" + context_block)
         user_content_parts.append(f"## Task\n{task.description}")
 
         return [
@@ -203,6 +279,13 @@ class BaseAgent:
             return ""
 
         sections: list[str] = []
+        if rag_context.hits:
+            for hit in rag_context.hits:
+                location = f"{hit.file_path}:{hit.start_line}-{hit.end_line}"
+                symbol = f" [{hit.symbol}]" if hit.symbol else ""
+                header = f"### {location}{symbol} (relevance: {hit.rerank_score:.3f})"
+                sections.append(f"{header}\n```\n{hit.text}\n```")
+            return "\n\n".join(sections)
         for chunk, source, score in zip(
             rag_context.chunks, rag_context.sources, rag_context.scores
         ):
@@ -232,12 +315,14 @@ class BaseAgent:
         if response.content:
             assistant_content.append({"type": "text", "text": response.content})
         for i, tc in enumerate(response.tool_calls):
-            assistant_content.append({
-                "type": "tool_use",
-                "id": f"toolu_{i:02d}",
-                "name": tc.tool_name,
-                "input": tc.arguments,
-            })
+            assistant_content.append(
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_{i:02d}",
+                    "name": tc.tool_name,
+                    "input": tc.arguments,
+                }
+            )
         messages.append({"role": "assistant", "content": assistant_content})
 
         # -- user turn: one tool_result block per result --
@@ -245,12 +330,17 @@ class BaseAgent:
         for i, (tc, tr) in enumerate(zip(response.tool_calls, tool_results)):
             raw_out = tr.output if hasattr(tr, "output") else str(tr)
             if isinstance(raw_out, str) and len(raw_out) > _MAX_TOOL_OUTPUT:
-                raw_out = raw_out[:_MAX_TOOL_OUTPUT] + f"\n... [truncated {len(raw_out) - _MAX_TOOL_OUTPUT} chars]"
-            result_content.append({
-                "type": "tool_result",
-                "tool_use_id": f"toolu_{i:02d}",
-                "content": str(raw_out) if raw_out is not None else "",
-            })
+                raw_out = (
+                    raw_out[:_MAX_TOOL_OUTPUT]
+                    + f"\n... [truncated {len(raw_out) - _MAX_TOOL_OUTPUT} chars]"
+                )
+            result_content.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": f"toolu_{i:02d}",
+                    "content": str(raw_out) if raw_out is not None else "",
+                }
+            )
         messages.append({"role": "user", "content": result_content})
 
         return messages

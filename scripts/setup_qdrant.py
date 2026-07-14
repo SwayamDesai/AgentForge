@@ -3,8 +3,9 @@
 
 Collections
 -----------
-codebase      — indexed source code for RAG (nomic-embed-text, dim=768)
-agent_memory  — semantic memory for distilled learnings (dim=768)
+codebase_v3   — named dense + BM25/IDF repository retrieval index
+embedding cache — content-addressed dense embeddings
+agent_memory  — semantic memory for distilled learnings
 """
 
 from __future__ import annotations
@@ -19,12 +20,10 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.models import Distance, VectorParams
 
 from src.core.config import Settings
+from src.rag.repository_index import RepositoryIndexingPipeline
 
 structlog.configure(processors=[structlog.dev.ConsoleRenderer()])
 logger = structlog.get_logger()
-
-_EMBED_DIM = 768
-_COLLECTIONS = ["codebase", "agent_memory"]
 
 
 def main() -> None:
@@ -32,17 +31,20 @@ def main() -> None:
     logger.info("setup_qdrant_start", url=settings.qdrant_url)
 
     client = QdrantClient(url=settings.qdrant_url)
+    # The indexing pipeline owns and validates the versioned dense+sparse schema.
+    RepositoryIndexingPipeline.initialize_schema(settings)
     existing = {c.name for c in client.get_collections().collections}
-
-    for name in _COLLECTIONS:
-        if name in existing:
-            logger.info("collection_exists", name=name)
-        else:
-            client.create_collection(
-                collection_name=name,
-                vectors_config=VectorParams(size=_EMBED_DIM, distance=Distance.COSINE),
-            )
-            logger.info("collection_created", name=name, dim=_EMBED_DIM)
+    name = "agent_memory"
+    if name in existing:
+        logger.info("collection_exists", name=name)
+    else:
+        client.create_collection(
+            collection_name=name,
+            vectors_config=VectorParams(
+                size=settings.embedding_dimension, distance=Distance.COSINE
+            ),
+        )
+        logger.info("collection_created", name=name, dim=settings.embedding_dimension)
 
     logger.info("setup_qdrant_complete")
 

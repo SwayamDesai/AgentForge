@@ -1,13 +1,10 @@
 """Core package — shared models, configuration, and LLM abstraction layer."""
 
 from src.core.config import Settings
-from src.core.llm import LLMProvider
 from src.core.models import (
-    AgentMessage,
     AgentType,
     CodeOutput,
     LLMResponse,
-    MessageType,
     RAGContext,
     ReviewComment,
     ReviewResult,
@@ -15,14 +12,12 @@ from src.core.models import (
     SecurityReport,
     Severity,
     Task,
-    TaskEvent,
     TaskStatus,
     ToolCall,
     ToolResult,
 )
 
 __all__ = [
-    "AgentMessage",
     "AgentType",
     "CodeOutput",
     "LLMProvider",
@@ -39,3 +34,11 @@ __all__ = [
     "ToolCall",
     "ToolResult",
 ]
+
+
+def __getattr__(name: str):
+    """Keep the public LLMProvider export without an eager cache/import cycle."""
+    if name == "LLMProvider":
+        from src.core.llm import LLMProvider
+        return LLMProvider
+    raise AttributeError(name)

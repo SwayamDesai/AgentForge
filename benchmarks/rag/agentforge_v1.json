@@ -1,0 +1,33 @@
+{
+  "dataset_id": "agentforge-repository-retrieval-v1",
+  "repository_id": "agentforge-eval-v1",
+  "revision": "19613d55c533f629d5b07cd0ab4b0c5b14cff8fd",
+  "description": "Repository-specific questions grounded in AgentForge source symbols at one immutable commit.",
+  "questions": [
+    {
+      "question_id": "circuit-breaker-failures",
+      "query": "Where does the model circuit breaker record failures and open after the rolling threshold?",
+      "relevant": [{"path": "src/core/llm.py", "symbol": "record_failure", "start_line": 95, "end_line": 115}]
+    },
+    {
+      "question_id": "parallel-review-node",
+      "query": "Which orchestration node runs review security and testing agents in parallel?",
+      "relevant": [{"path": "src/orchestrator/graph.py", "symbol": "node_parallel_review", "start_line": 230, "end_line": 283}]
+    },
+    {
+      "question_id": "workspace-path-prefix",
+      "query": "Where are filesystem tool paths prefixed so an agent stays inside its task workspace?",
+      "relevant": [{"path": "src/mcp/client.py", "symbol": "_prefix_path", "start_line": 266, "end_line": 271}]
+    },
+    {
+      "question_id": "coding-file-parser",
+      "query": "Which coding agent method parses the generated files section into path and description records?",
+      "relevant": [{"path": "src/agents/coding.py", "symbol": "_parse_file_list", "start_line": 118, "end_line": 132}]
+    },
+    {
+      "question_id": "pending-task-start",
+      "query": "Which API endpoint starts an existing pending task and rejects duplicate claims?",
+      "relevant": [{"path": "src/api/main.py", "symbol": "run_task", "start_line": 291, "end_line": 318}]
+    }
+  ]
+}

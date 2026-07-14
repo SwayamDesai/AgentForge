@@ -39,6 +39,7 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
 #input-card { background: #161b27; border: 1px solid #1e2433; border-radius: 8px; padding: 14px; }
 #task-input { width: 100%; background: transparent; border: none; outline: none; color: #e2e8f0; font-size: 14px; resize: none; min-height: 72px; font-family: inherit; line-height: 1.5; }
 #task-input::placeholder { color: #334155; }
+#repository-select { width: 100%; margin-bottom: 10px; background: #0f1117; color: #cbd5e1; border: 1px solid #273247; border-radius: 5px; padding: 8px 10px; font-size: 12px; }
 #input-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; border-top: 1px solid #1e2433; padding-top: 10px; }
 #hint { font-size: 11px; color: #334155; }
 #submit-btn { background: #2563eb; color: white; border: none; padding: 7px 18px; border-radius: 5px; font-size: 13px; font-weight: 500; cursor: pointer; transition: background 0.15s; }
@@ -83,6 +84,22 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
 .comment-text { color: #94a3b8; margin-top: 3px; }
 .summary-box { background: #0f1117; border-radius: 4px; padding: 10px 12px; font-size: 12px; color: #94a3b8; white-space: pre-wrap; line-height: 1.6; max-height: 180px; overflow-y: auto; }
 .divider { border: none; border-top: 1px solid #1e2433; margin: 12px 0; }
+#approval-card { display:none; background:#2a1f10; border:1px solid #92400e; border-radius:8px; padding:14px; }
+.approval-row { background:#0f1117; border-radius:5px; padding:10px; margin-top:8px; font-size:12px; }
+.approval-actions { display:flex; gap:8px; margin-top:9px; }
+.approval-actions button { border:0; border-radius:4px; padding:6px 12px; cursor:pointer; color:white; }
+.approve-btn { background:#15803d; } .reject-btn { background:#b91c1c; }
+.dot-cancelled { background:#f59e0b; }
+#telemetry-card { display:none; background:#161b27; border:1px solid #1e2433; border-radius:8px; padding:14px; }
+.telemetry-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+.telemetry-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(125px,1fr)); gap:8px; }
+.metric { background:#0f1117; border:1px solid #1e2433; border-radius:5px; padding:9px; min-height:58px; }
+.metric-label { color:#64748b; font-size:10px; text-transform:uppercase; letter-spacing:.05em; }
+.metric-value { color:#e2e8f0; font-size:15px; font-weight:600; margin-top:5px; overflow:hidden; text-overflow:ellipsis; }
+.task-controls { display:flex; gap:7px; }
+.task-controls button { border:1px solid #334155; color:#cbd5e1; background:#1e2433; border-radius:4px; padding:5px 10px; cursor:pointer; font-size:11px; }
+.task-controls button:hover { border-color:#64748b; }
+.task-controls .danger { color:#fca5a5; border-color:#7f1d1d; }
 </style>
 </head>
 <body>
@@ -96,7 +113,7 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
   <div id="topbar">
     <div>
       <h1>Multi-Agent Coder</h1>
-      <p>Coding · Review · Security · Testing · Docs</p>
+      <p>Plan · Code · Review · Container Test · Repair</p>
     </div>
     <div id="api-status"><div id="api-dot"></div><span id="api-label">checking…</span></div>
   </div>
@@ -104,6 +121,7 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
   <div id="content">
 
     <div id="input-card">
+      <select id="repository-select" aria-label="Repository"><option value="">Loading repositories…</option></select>
       <textarea id="task-input" placeholder="Describe what you want to build…&#10;&#10;e.g. Build a FastAPI todo API with CRUD endpoints, write tests, push to GitHub as 'todo-api', then screenshot the Swagger UI."></textarea>
       <div id="input-footer">
         <span id="hint">⌘↵ to submit</span>
@@ -125,14 +143,14 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
           <div class="step-name">Coding</div>
         </div>
         <div class="step-connector" id="conn-2"></div>
-        <div class="step" id="step-parallel_review">
-          <div class="step-dot" id="dot-parallel_review">3</div>
+        <div class="step" id="step-review">
+          <div class="step-dot" id="dot-review">3</div>
           <div class="step-name">Review</div>
         </div>
         <div class="step-connector" id="conn-3"></div>
-        <div class="step" id="step-docs">
-          <div class="step-dot" id="dot-docs">4</div>
-          <div class="step-name">Docs</div>
+        <div class="step" id="step-test">
+          <div class="step-dot" id="dot-test">4</div>
+          <div class="step-name">Test</div>
         </div>
         <div class="step-connector" id="conn-4"></div>
         <div class="step" id="step-finalize">
@@ -142,18 +160,37 @@ body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; c
       </div>
     </div>
 
+    <div id="telemetry-card">
+      <div class="telemetry-head">
+        <div class="section-label" style="margin:0">Live execution telemetry</div>
+        <div class="task-controls">
+          <button id="cancel-btn" class="danger" onclick="cancelCurrentTask()">Cancel</button>
+          <button id="resume-btn" onclick="resumeCurrentTask()" style="display:none">Resume</button>
+        </div>
+      </div>
+      <div class="telemetry-grid" id="telemetry-grid"></div>
+    </div>
+
+    <div id="approval-card">
+      <div class="section-label" style="color:#fbbf24">Human approval required</div>
+      <div id="approval-list"></div>
+    </div>
+
     <div id="result-card"></div>
 
   </div>
 </div>
 
 <script>
-const STEPS = ['planning','coding','parallel_review','docs','finalize'];
-const STEP_PCT = {planning:18, coding:40, parallel_review:68, docs:85, finalize:100};
-const STEP_LABELS = {planning:'Planning…', coding:'Coding…', parallel_review:'Reviewing…', docs:'Writing docs…', finalize:'Done'};
-const CONN = {planning:null, coding:'conn-1', parallel_review:'conn-2', docs:'conn-3', finalize:'conn-4'};
+const STEPS = ['planning','coding','review','test','finalize'];
+const STEP_PCT = {planning:18, coding:40, review:65, test:85, finalize:100};
+const STEP_LABELS = {planning:'Planning…', coding:'Coding…', review:'Reviewing…', test:'Testing in Docker…', finalize:'Done'};
+const CONN = {planning:null, coding:'conn-1', review:'conn-2', test:'conn-3', finalize:'conn-4'};
 
 let evtSource = null;
+let approvalTimer = null;
+let telemetryTimer = null;
+let currentTaskId = null;
 
 // ── API status check ──────────────────────────────────────────────────────────
 async function checkApi() {
@@ -165,6 +202,21 @@ async function checkApi() {
   } catch { document.getElementById('api-label').textContent = 'API offline'; }
 }
 checkApi();
+
+async function loadRepositories() {
+  const select = document.getElementById('repository-select');
+  try {
+    const response = await fetch('/repositories');
+    const repos = await response.json();
+    if (!response.ok) throw new Error(repos.detail || 'Could not load repositories');
+    select.innerHTML = repos.length
+      ? repos.map(repo => `<option value="${esc(repo.repository_id)}">${esc(repo.name)} · ${esc(repo.branch || 'detached')} · ${repo.dirty ? 'uncommitted changes excluded' : 'clean'}</option>`).join('')
+      : '<option value="">No configured Git repositories found</option>';
+  } catch (e) {
+    select.innerHTML = '<option value="">Repository discovery unavailable</option>';
+  }
+}
+loadRepositories();
 
 // ── History ───────────────────────────────────────────────────────────────────
 async function loadHistory() {
@@ -185,20 +237,24 @@ async function loadHistory() {
 }
 
 async function loadTask(id) {
+  currentTaskId = id;
   document.querySelectorAll('.task-item').forEach(el => el.classList.remove('active'));
   event?.currentTarget?.classList.add('active');
   try {
     const t = await fetch(`/tasks/${id}`).then(r => r.json());
     if (t.result) renderResult(t.result);
-    document.getElementById('result-card').style.display = 'block';
-    document.getElementById('progress-card').style.display = 'none';
+    else document.getElementById('result-card').style.display = 'none';
+    document.getElementById('progress-card').style.display = t.status === 'executing' ? 'block' : 'none';
+    startTelemetryPolling(id);
+    if (t.status === 'executing') { startApprovalPolling(id); openStream(id); }
   } catch(e) {}
 }
 
 // ── Submit ────────────────────────────────────────────────────────────────────
 async function submitTask() {
   const desc = document.getElementById('task-input').value.trim();
-  if (!desc) return;
+  const repositoryId = document.getElementById('repository-select').value;
+  if (!desc || !repositoryId) return;
 
   setSubmitting(true);
   resetProgress();
@@ -210,8 +266,11 @@ async function submitTask() {
     const {task_id} = await fetch('/tasks/run', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({title: desc.slice(0,60), description: desc})
-    }).then(r => r.json());
+      body: JSON.stringify({title: desc.slice(0,60), description: desc, workspace_mode: 'repository', repository_id: repositoryId})
+    }).then(async r => { const body = await r.json(); if (!r.ok) throw new Error(body.detail || 'Request failed'); return body; });
+    currentTaskId = task_id;
+    startApprovalPolling(task_id);
+    startTelemetryPolling(task_id);
     openStream(task_id);
   } catch(e) {
     setSubmitting(false);
@@ -230,19 +289,36 @@ function openStream(taskId) {
 function handleEvent(data, taskId) {
   if (data.event === 'node_completed') {
     const node = data.node;
+    if (node === 'repair') {
+      setStep('coding', 'running');
+      setPct(35, 'Repairing…');
+      return;
+    }
     setStep(node, 'done');
     const nextIdx = STEPS.indexOf(node) + 1;
     if (nextIdx < STEPS.length) setStep(STEPS[nextIdx], 'running');
     setPct(STEP_PCT[node] || 0, STEP_LABELS[node] || node);
   }
-  if (data.event === 'task_completed' || data.status === 'completed') {
+  if (data.status === 'completed') {
     STEPS.forEach(s => setStep(s, 'done'));
     setPct(100, 'Done');
     setTimeout(() => fetchResult(taskId), 400);
   }
+  if (data.event === 'task_completed' && data.status !== 'completed') {
+    setSubmitting(false);
+    stopLivePolling();
+    showError(`Task ${data.status || 'stopped'} before verification completed`);
+  }
   if (data.event === 'task_failed') {
     setSubmitting(false);
+    stopLivePolling();
     showError(data.error || 'Task failed');
+  }
+  if (data.event === 'task_cancelled') {
+    setSubmitting(false);
+    setPct(0, 'Cancelled');
+    stopLivePolling();
+    pollTelemetry(taskId);
   }
 }
 
@@ -252,7 +328,112 @@ async function fetchResult(taskId) {
     renderResult(t.result || {});
   } catch(e) {}
   setSubmitting(false);
+  stopLivePolling();
+  pollTelemetry(taskId);
   loadHistory();
+}
+
+// ── Observability and lifecycle controls ─────────────────────────────────────
+async function pollTelemetry(taskId) {
+  try {
+    const response = await fetch(`/tasks/${taskId}/telemetry`);
+    const t = await response.json();
+    if (!response.ok) throw new Error(t.detail || 'Telemetry unavailable');
+    document.getElementById('telemetry-card').style.display = 'block';
+    const eta = t.estimated_seconds_remaining == null ? '—' : formatDuration(t.estimated_seconds_remaining);
+    const metrics = [
+      ['State', `${t.execution_state || t.status}${t.current_stage ? ' · '+t.current_stage : ''}`],
+      ['Progress', `${Number(t.progress_percent).toFixed(0)}% · ETA ${eta}`],
+      ['Latency', formatDuration(t.elapsed_seconds)],
+      ['Models', `${t.model_calls} calls · ${fmtNumber(t.consumed_tokens)} tokens`],
+      ['Cache', `${t.cache_hits} hits · ${fmtNumber(t.estimated_tokens_saved)} saved`],
+      ['Tools', `${t.tool_successes}/${t.tool_calls} ok · ${t.tool_failures} failed`],
+      ['Rate limits', `${t.rate_limit_retries} retries · ${t.provider_fallbacks} fallbacks`],
+      ['Repairs / failures', `${t.repair_attempts} / ${t.failures.length}`],
+    ];
+    document.getElementById('telemetry-grid').innerHTML = metrics.map(([label,value]) =>
+      `<div class="metric"><div class="metric-label">${esc(label)}</div><div class="metric-value" title="${esc(value)}">${esc(value)}</div></div>`
+    ).join('');
+    const active = ['queued','running','cancellation_requested'].includes(t.execution_state);
+    document.getElementById('cancel-btn').style.display = active ? 'block' : 'none';
+    document.getElementById('resume-btn').style.display = ['cancelled','failed'].includes(t.execution_state) ? 'block' : 'none';
+    if (active) setPct(t.progress_percent, t.current_stage ? `${t.current_stage}…` : 'Queued…');
+    else stopLivePolling();
+  } catch (_) {}
+}
+
+const DASHBOARD_POLL_INTERVAL_MS = 3000;
+
+function startTelemetryPolling(taskId) {
+  stopTelemetryPolling();
+  pollTelemetry(taskId);
+  telemetryTimer = setInterval(() => pollTelemetry(taskId), DASHBOARD_POLL_INTERVAL_MS);
+}
+
+function stopTelemetryPolling() {
+  if (telemetryTimer) clearInterval(telemetryTimer);
+  telemetryTimer = null;
+}
+
+async function lifecycleAction(action) {
+  if (!currentTaskId) return;
+  const response = await fetch(`/tasks/${currentTaskId}/${action}`, {method:'POST'});
+  const body = await response.json();
+  if (!response.ok) { alert(body.detail || `${action} failed`); return; }
+  if (action === 'resume') {
+    setSubmitting(true); resetProgress();
+    document.getElementById('progress-card').style.display = 'block';
+    startApprovalPolling(currentTaskId); openStream(currentTaskId);
+  }
+  pollTelemetry(currentTaskId); loadHistory();
+}
+
+function cancelCurrentTask() { lifecycleAction('cancel'); }
+function resumeCurrentTask() { lifecycleAction('resume'); }
+
+function startApprovalPolling(taskId) {
+  stopApprovalPolling();
+  const poll = async () => {
+    try {
+      const response = await fetch(`/tasks/${taskId}/approvals`);
+      if (!response.ok) return;
+      const pending = (await response.json()).filter(item => item.status === 'pending');
+      const card = document.getElementById('approval-card');
+      card.style.display = pending.length ? 'block' : 'none';
+      document.getElementById('approval-list').innerHTML = pending.map(item => `
+        <div class="approval-row">
+          <strong>${esc(item.tool_name)}</strong> · ${esc(item.actor)}
+          <div style="color:#94a3b8;margin-top:5px"><code>${esc(JSON.stringify(item.argument_summary))}</code></div>
+          <div style="color:#64748b;margin-top:4px">Expires ${esc(new Date(item.expires_at).toLocaleTimeString())}</div>
+          <div class="approval-actions">
+            <button class="approve-btn" onclick="decideApproval('${taskId}','${item.request_id}',true)">Approve once</button>
+            <button class="reject-btn" onclick="decideApproval('${taskId}','${item.request_id}',false)">Reject</button>
+          </div>
+        </div>`).join('');
+    } catch (_) {}
+  };
+  poll();
+  approvalTimer = setInterval(poll, DASHBOARD_POLL_INTERVAL_MS);
+}
+
+function stopApprovalPolling() {
+  if (approvalTimer) clearInterval(approvalTimer);
+  approvalTimer = null;
+  document.getElementById('approval-card').style.display = 'none';
+}
+
+function stopLivePolling() {
+  stopTelemetryPolling();
+  stopApprovalPolling();
+}
+
+async function decideApproval(taskId, approvalId, approve) {
+  const action = approve ? 'approve' : 'reject';
+  const response = await fetch(`/tasks/${taskId}/approvals/${approvalId}/${action}`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({approve, decided_by:'local-operator'})
+  });
+  if (!response.ok) alert((await response.json()).detail || 'Approval decision failed');
 }
 
 // ── Progress helpers ──────────────────────────────────────────────────────────
@@ -301,17 +482,17 @@ function renderResult(result) {
   const security = result.security || {};
   const testing = result.testing || {};
 
-  const reviewOk = review.approved !== false;
-  const secOk = security.passed !== false;
+  const reviewOk = review.approved === true;
+  const secOk = security.passed === true;
   const passed = testing.passed || 0;
   const failed = testing.failed || 0;
 
   // Cost: sum all agents
-  const cost = ['coding','review','security','testing','documentation']
+  const cost = ['coding','review','security']
     .reduce((s,k) => s + ((result[k]||{}).total_cost_usd||0), 0);
 
-  const fileRows = (coding.files_created||[]).map(f =>
-    `<div class="file-row"><span class="file-name">${esc(f.path||f)}</span><span class="file-desc">${esc(f.description||'')}</span></div>`
+  const fileRows = (result.changed_files||[]).map(f =>
+    `<div class="file-row"><span class="file-name">${esc(f.path||f)}</span><span class="file-desc">${esc(f.operation||'changed')}</span></div>`
   ).join('');
 
   const commentRows = (review.comments||[]).slice(0,6).map(c => `
@@ -348,6 +529,8 @@ function showError(msg) {
 // ── Utilities ─────────────────────────────────────────────────────────────────
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function fmtDate(s) { const d = new Date(s); return d.toLocaleDateString()+' '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}); }
+function fmtNumber(n) { return Number(n||0).toLocaleString(); }
+function formatDuration(seconds) { const s=Math.max(0,Math.round(Number(seconds)||0)); return s<60?`${s}s`:`${Math.floor(s/60)}m ${s%60}s`; }
 function sevBadge(s) { return {BLOCKER:'badge-red',MAJOR:'badge-red',MINOR:'badge-yellow',NIT:'badge-gray'}[String(s).toUpperCase()]||'badge-gray'; }
 
 document.getElementById('task-input').addEventListener('keydown', e => {

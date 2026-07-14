@@ -14,18 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
-from uuid import UUID
+from typing import Any, AsyncIterator, Literal
+from uuid import UUID, uuid4
 
 import structlog
 from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from src.core.config import Settings
 from src.core.database import Database
@@ -34,13 +35,29 @@ from src.core.models import Task, TaskStatus
 from src.tools.registry import ToolRegistry
 from src.mcp.client import MCPClientManager
 from src.rag.retriever import RAGRetriever
-from src.rag.ingestion import CodeIngestionPipeline
+from src.rag.repository_index import RepositoryIndexingPipeline
 from src.orchestrator.graph import Orchestrator
+from src.orchestrator.graph import OrchestrationCancelled
 from src.observability.tracing import LangfuseTracer
-from src.cache.semantic import SemanticTaskCache
-from src.memory.episodic import SemanticEpisodicMemory
-from src.api.middleware import RateLimitMiddleware, RequestLoggingMiddleware, IdempotencyMiddleware
+from src.cache.semantic import SemanticInferenceCache
+from src.memory.service import MemoryService
+from src.memory.store import QdrantMemoryStore
+from src.memory.working import WorkingMemory
+from src.api.middleware import (
+    IdempotencyMiddleware,
+    LocalOnlyMiddleware,
+    RateLimitMiddleware,
+    RequestLoggingMiddleware,
+)
 from src.api.websocket import websocket_task_handler, publish_event, task_channel
+from src.repository.service import RepositoryConflictError, RepositoryError, RepositoryService
+from src.approvals.models import ApprovalDecision
+from src.approvals.service import (
+    ApprovalService, InMemoryApprovalStore, RedisApprovalStore,
+    resolve_approval_signing_key,
+)
+from src.execution import ExecutionState, open_checkpointer
+from src.observability.task_telemetry import build_task_telemetry, stage_progress
 
 logger = structlog.get_logger(__name__)
 
@@ -49,12 +66,21 @@ logger = structlog.get_logger(__name__)
 class CreateTaskRequest(BaseModel):
     title: str
     description: str
-    metadata: dict[str, Any] = {}
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    workspace_mode: Literal["repository", "scratch"] = "repository"
+    repository_id: str | None = None
+
+    @model_validator(mode="after")
+    def require_repository(self) -> "CreateTaskRequest":
+        if self.workspace_mode == "repository" and not self.repository_id:
+            raise ValueError("repository_id is required for repository tasks")
+        if "_agentforge" in self.metadata:
+            raise ValueError("metadata key '_agentforge' is reserved")
+        return self
 
 
 class IngestRequest(BaseModel):
-    directory: str
-    extensions: list[str] | None = None
+    repository_id: str
 
 
 # ── Application state ─────────────────────────────────────────────────────────
@@ -81,9 +107,13 @@ async def lifespan(app: FastAPI):
 
     db = Database(settings)
     await db.init_db()
+    checkpoint_context = open_checkpointer(settings)
+    checkpointer = await checkpoint_context.__aenter__()
 
     tracer = LangfuseTracer(settings)
     llm = LLMProvider(settings, tracer=tracer)
+    semantic_cache = SemanticInferenceCache(settings, llm)
+    llm.attach_semantic_cache(semantic_cache)
 
     # Start MCP client manager (filesystem + optional GitHub/Playwright servers)
     mcp = MCPClientManager(settings)
@@ -93,20 +123,29 @@ async def lifespan(app: FastAPI):
     fallback_tools = ToolRegistry(str(settings.workspace_dir))
     tools = mcp if mcp.get_tool_names() else fallback_tools
 
-    rag = RAGRetriever(settings, llm)
-    ingestion = CodeIngestionPipeline(settings, llm, db)
+    rag = RAGRetriever(settings, llm, db)
+    repository_index = RepositoryIndexingPipeline(settings, llm, db)
 
-    episodic_memory: SemanticEpisodicMemory | None = None
-    if settings.episodic_memory_enabled:
+    memory_service: MemoryService | None = None
+    if settings.memory_enabled:
         try:
-            episodic_memory = SemanticEpisodicMemory(settings.qdrant_url, llm)
-            logger.info("episodic_memory_enabled")
+            memory_service = MemoryService(
+                WorkingMemory(
+                    settings.redis_url, settings.memory_working_ttl_seconds
+                ),
+                QdrantMemoryStore(settings, llm),
+                top_k=settings.memory_top_k,
+                min_similarity=settings.memory_min_similarity,
+                max_context_chars=settings.memory_max_context_chars,
+                episodic_ttl_days=settings.memory_episodic_ttl_days,
+                semantic_ttl_days=settings.memory_semantic_ttl_days,
+                procedural_ttl_days=settings.memory_procedural_ttl_days,
+            )
+            logger.info("four_layer_memory_enabled")
         except Exception as exc:
-            logger.warning("episodic_memory_unavailable", error=str(exc))
+            logger.warning("memory_service_unavailable", error=str(exc))
 
-    orchestrator = Orchestrator(settings, llm, tools, rag, episodic_memory=episodic_memory)
-
-    semantic_cache = SemanticTaskCache(settings, llm)
+    repositories = RepositoryService(settings)
 
     redis_client: Any = None
     try:
@@ -117,6 +156,24 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("redis_unavailable_at_startup", error=str(exc))
 
+    approval_store = RedisApprovalStore(redis_client) if redis_client else InMemoryApprovalStore()
+    approval_key = resolve_approval_signing_key(
+        settings.approval_signing_key, settings.approval_signing_key_file
+    )
+    approval_service = ApprovalService(
+        approval_store,
+        approval_key if redis_client else "",
+        ttl_seconds=settings.approval_ttl_seconds,
+        wait_seconds=settings.approval_wait_seconds,
+        poll_seconds=settings.approval_poll_seconds,
+    )
+    orchestrator = Orchestrator(
+        settings, llm, tools, rag,
+        memory_service=memory_service,
+        approval_service=approval_service,
+        checkpointer=checkpointer,
+    )
+
     _state.update({
         "settings": settings,
         "db": db,
@@ -124,13 +181,37 @@ async def lifespan(app: FastAPI):
         "tools": tools,
         "mcp": mcp,
         "rag": rag,
-        "ingestion": ingestion,
+        "repository_index": repository_index,
         "orchestrator": orchestrator,
         "redis": redis_client,
         "tracer": tracer,
         "semantic_cache": semantic_cache,
-        "episodic_memory": episodic_memory,
+        "memory_service": memory_service,
+        "repositories": repositories,
+        "approvals": approval_service,
+        "checkpoint_context": checkpoint_context,
+        "running_tasks": {},
     })
+
+    if settings.execution_recover_on_startup:
+        recovered = await db.recover_stale_executions(
+            settings.execution_stale_after_seconds
+        )
+        for recovered_execution in recovered:
+            recovered_id = recovered_execution.task_id
+            recovered_task = await db.get_task(recovered_id)
+            if recovered_task:
+                await db.append_event(
+                    recovered_id, "execution_recovered", None,
+                    {
+                        "reason": "pending queue item or stale worker heartbeat",
+                        "resume": recovered_execution.resume_requested,
+                    },
+                )
+                await _dispatch_task(
+                    recovered_task,
+                    resume=recovered_execution.resume_requested,
+                )
 
     logger.info(
         "server_ready",
@@ -141,10 +222,19 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    running = list(_state.get("running_tasks", {}).values())
+    for background in running:
+        background.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+    if memory_service:
+        await memory_service.close()
+    await semantic_cache.close()
     await db.close()
     if redis_client:
         await redis_client.aclose()
     await mcp.stop()
+    await checkpoint_context.__aexit__(None, None, None)
     logger.info("server_shutdown")
 
 
@@ -163,9 +253,10 @@ app = FastAPI(
 app.add_middleware(IdempotencyMiddleware, redis_url=_startup_settings.redis_url)
 app.add_middleware(RateLimitMiddleware, redis_url=_startup_settings.redis_url)
 app.add_middleware(RequestLoggingMiddleware)
+app.add_middleware(LocalOnlyMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_startup_settings.api_allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -186,6 +277,13 @@ async def ui() -> FileResponse:
 async def health() -> dict[str, Any]:
     """Liveness check — returns 200 if the process is alive."""
     return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+
+
+@app.get("/metrics/inference")
+async def inference_metrics() -> dict[str, int]:
+    """Process-local routing, batching, cache and token-savings counters."""
+    llm: LLMProvider = _state["llm"]
+    return llm.metrics_snapshot()
 
 
 @app.get("/health/ready")
@@ -246,10 +344,96 @@ async def readiness() -> dict[str, Any]:
 
 # ── Task CRUD — CQRS read model (direct PostgreSQL) ──────────────────────────
 
+@app.get("/repositories")
+async def list_repositories() -> list[dict[str, Any]]:
+    """Discover valid Git repositories below server-configured roots."""
+    repositories: RepositoryService = _state["repositories"]
+    return [
+        {
+            "repository_id": item.repository_id,
+            "name": item.name,
+            "branch": item.branch,
+            "head_commit": item.head_commit,
+            "dirty": item.dirty,
+            "change_count": len(item.changes),
+        }
+        for item in await repositories.discover()
+    ]
+
+
+async def _task_from_request(req: CreateTaskRequest) -> Task:
+    metadata = dict(req.metadata)
+    context: dict[str, Any] = {"workspace_mode": req.workspace_mode}
+    if req.workspace_mode == "repository":
+        repositories: RepositoryService = _state["repositories"]
+        try:
+            repository = await repositories.get(req.repository_id or "")
+        except RepositoryError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        context["repository"] = {
+            "repository_id": repository.repository_id,
+            "base_revision": repository.head_commit,
+            "dirty_at_selection": repository.dirty,
+        }
+    metadata["_agentforge"] = context
+    return Task(title=req.title, description=req.description, metadata=metadata)
+
+
+async def _prepare_task_workspace(task: Task) -> Task:
+    context = dict(task.metadata.get("_agentforge", {}))
+    if context.get("workspace_mode") != "repository":
+        return task
+    selection = context.get("repository", {})
+    repositories: RepositoryService = _state["repositories"]
+    try:
+        worktree = await repositories.create_worktree(
+            selection.get("repository_id", ""),
+            task.task_id,
+            selection.get("base_revision", ""),
+        )
+    except RepositoryConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RepositoryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    context["workspace_prefix"] = worktree.workspace_prefix
+    context["worktree"] = {
+        "base_revision": worktree.base_revision,
+        "path": str(worktree.path),
+    }
+    repository_index: RepositoryIndexingPipeline = _state["repository_index"]
+    indexed = await repository_index.index_repository(
+        worktree.path,
+        worktree.repository.repository_id,
+        worktree.base_revision,
+    )
+    manifest = indexed["manifest"]
+    test_inventory = manifest.get("tests", {})
+    context["repository_index"] = {
+        "generation": indexed["generation"],
+        "index_signature": indexed["index_signature"],
+        "cache_hit": indexed["cache_hit"],
+        "stats": indexed.get("stats", {}),
+    }
+    context["repository_summary"] = {
+        "languages": manifest.get("languages", [])[:8],
+        "dependencies": manifest.get("dependencies", [])[:30],
+        "entry_points": manifest.get("entry_points", [])[:15],
+        "tests": {
+            "files": test_inventory.get("files", [])[:40],
+            "frameworks": test_inventory.get("frameworks", []),
+            "config_files": test_inventory.get("config_files", [])[:20],
+            "commands": test_inventory.get("commands", [])[:10],
+        },
+        "components": manifest.get("components", [])[:20],
+        "important_files": manifest.get("important_files", [])[:20],
+        "warnings": manifest.get("warnings", [])[:10],
+    }
+    return task.model_copy(update={"metadata": {**task.metadata, "_agentforge": context}})
+
 @app.post("/tasks", status_code=201)
 async def create_task(req: CreateTaskRequest) -> dict[str, Any]:
     """Create a new task and persist it to PostgreSQL."""
-    task = Task(title=req.title, description=req.description, metadata=req.metadata)
+    task = await _task_from_request(req)
     db: Database = _state["db"]
     await db.save_task(task)
     await db.append_event(task.task_id, "task_created", None, {"title": task.title})
@@ -286,6 +470,65 @@ async def get_task_events(task_id: str) -> list[dict[str, Any]]:
     return [e.model_dump(mode="json") for e in events]
 
 
+@app.get("/tasks/{task_id}/telemetry")
+async def get_task_telemetry(task_id: str) -> dict[str, Any]:
+    task_uuid = UUID(task_id)
+    db: Database = _state["db"]
+    task = await db.get_task(task_uuid)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    execution = await db.get_execution(task_uuid)
+    events = await db.get_task_events(task_uuid)
+    approvals = await _state["approvals"].list_task(task_uuid)
+    pending = sum(item.status.value == "pending" for item in approvals)
+    llm: LLMProvider = _state["llm"]
+    telemetry = build_task_telemetry(
+        task,
+        execution,
+        events,
+        live_inference=llm.task_metrics_snapshot(task_id),
+        pending_approvals=pending,
+    )
+    return telemetry.model_dump(mode="json")
+
+
+@app.get("/tasks/{task_id}/approvals")
+async def list_task_approvals(task_id: str) -> list[dict[str, Any]]:
+    """List safe, token-free approval records for one existing task."""
+    task_uuid = UUID(task_id)
+    if await _state["db"].get_task(task_uuid) is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    items = await _state["approvals"].list_task(task_uuid)
+    return [item.model_dump(mode="json") for item in items]
+
+
+async def _decide_approval(task_id: str, approval_id: str, decision: ApprovalDecision) -> dict[str, str]:
+    task_uuid = UUID(task_id)
+    if await _state["db"].get_task(task_uuid) is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    expected = decision.approve
+    ok = await _state["approvals"].decide(
+        task_uuid, UUID(approval_id), expected, decision.decided_by
+    )
+    if not ok:
+        raise HTTPException(status_code=409, detail="Approval is missing, expired, cross-task, or already decided")
+    return {"status": "approved" if expected else "rejected"}
+
+
+@app.post("/tasks/{task_id}/approvals/{approval_id}/approve")
+async def approve_action(task_id: str, approval_id: str, decision: ApprovalDecision) -> dict[str, str]:
+    if not decision.approve:
+        raise HTTPException(status_code=422, detail="approve must be true")
+    return await _decide_approval(task_id, approval_id, decision)
+
+
+@app.post("/tasks/{task_id}/approvals/{approval_id}/reject")
+async def reject_action(task_id: str, approval_id: str, decision: ApprovalDecision) -> dict[str, str]:
+    if decision.approve:
+        raise HTTPException(status_code=422, detail="approve must be false")
+    return await _decide_approval(task_id, approval_id, decision)
+
+
 # ── Task execution — CQRS write path ─────────────────────────────────────────
 
 @app.post("/tasks/{task_id}/run")
@@ -300,16 +543,18 @@ async def run_task(task_id: str) -> dict[str, Any]:
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 
-    if task.status == TaskStatus.EXECUTING:
-        raise HTTPException(status_code=409, detail="Task is already running")
+    if task.status != TaskStatus.PENDING:
+        raise HTTPException(status_code=409, detail=f"Task cannot start from status {task.status.value}")
 
+    task = await _prepare_task_workspace(task)
+    if not await db.claim_pending_task(task.task_id):
+        raise HTTPException(status_code=409, detail="Task was already claimed by another request")
     task.status = TaskStatus.EXECUTING
     task.updated_at = datetime.now(timezone.utc)
     await db.save_task(task)
     await db.append_event(task.task_id, "task_started", None, {"title": task.title})
-
-    # Fire and forget — result is written back to PostgreSQL when done
-    asyncio.create_task(_run_orchestrator(task))
+    await db.enqueue_execution(task.task_id)
+    await _dispatch_task(task)
 
     return {
         "task_id": task_id,
@@ -318,24 +563,59 @@ async def run_task(task_id: str) -> dict[str, Any]:
     }
 
 
-async def _run_orchestrator(task: Task) -> None:
+async def _dispatch_task(task: Task, *, resume: bool = False) -> None:
+    """Dispatch through Celery when enabled, otherwise use a recoverable local lease."""
+    settings: Settings = _state["settings"]
+    db: Database = _state["db"]
+    task_id = str(task.task_id)
+    if settings.celery_enabled:
+        try:
+            from src.worker.tasks import orchestrate_task
+            queued = orchestrate_task.delay(task.model_dump(mode="json"), resume)
+            await db.set_execution_job(task.task_id, str(queued.id))
+            logger.info("celery_task_dispatched", task_id=task_id, resume=resume)
+            return
+        except Exception as exc:
+            logger.warning("celery_dispatch_failed_falling_back", error=str(exc))
+    background = asyncio.create_task(_run_orchestrator(task, resume=resume))
+    running: dict[str, asyncio.Task[Any]] = _state.setdefault("running_tasks", {})
+    running[task_id] = background
+    background.add_done_callback(lambda _: running.pop(task_id, None))
+
+
+async def _run_orchestrator(task: Task, *, resume: bool = False) -> None:
     """Background coroutine: runs orchestrator and persists results."""
     db: Database = _state["db"]
     orchestrator: Orchestrator = _state["orchestrator"]
     redis = _state.get("redis")
     tracer: LangfuseTracer = _state["tracer"]
-    semantic_cache: SemanticTaskCache = _state["semantic_cache"]
     task_id = str(task.task_id)
+    worker_id = f"api:{os.getpid()}"
+
+    if not await db.claim_execution(task.task_id, worker_id):
+        logger.info("execution_claim_skipped", task_id=task_id)
+        return
 
     tracer.start_trace(task_id, task.title, task.description)
 
-    async def _emit(event: dict) -> None:
+    async def _emit(event: dict[str, Any]) -> None:
+        node = str(event.get("node") or event.get("event") or "running")
+        await db.heartbeat_execution(task.task_id, node, stage_progress(node))
+        await db.append_event(task.task_id, "orchestrator_progress", None, event)
         if redis:
             await publish_event(redis, task_id, event)
 
+    async def _cancelled() -> bool:
+        return await db.cancellation_requested(task.task_id)
+
     try:
         await _emit({"event": "orchestrator_started", "task_id": task_id})
-        result = await orchestrator.run(task, progress_callback=_emit)
+        result = await orchestrator.run(
+            task,
+            progress_callback=_emit,
+            resume=resume,
+            cancellation_check=_cancelled,
+        )
 
         task.status = TaskStatus(result.get("status", TaskStatus.COMPLETED.value))
         task.result = result.get("final_output")
@@ -346,31 +626,110 @@ async def _run_orchestrator(task: Task) -> None:
             "status": task.status.value,
             "retry_counts": result.get("retry_counts", {}),
         })
+        await db.finish_execution(
+            task.task_id,
+            ExecutionState.SUCCEEDED
+            if task.status == TaskStatus.COMPLETED
+            else ExecutionState.FAILED,
+            error=task.error,
+        )
         await _emit({
             "event": "task_completed",
             "status": task.status.value,
             "task_id": task_id,
         })
 
-        # Store result in semantic cache for future similar tasks
-        if task.result:
-            await semantic_cache.set(task.description, task.result)
-
         tracer.end_trace(task_id, task.status.value, task.result)
         logger.info("background_task_done", task_id=task_id, status=task.status.value)
 
+    except OrchestrationCancelled:
+        task.status = TaskStatus.CANCELLED
+        task.error = "Cancelled by operator"
+        task.updated_at = datetime.now(timezone.utc)
+        await db.save_task(task)
+        await db.finish_execution(
+            task.task_id, ExecutionState.CANCELLED, error=task.error
+        )
+        await db.append_event(
+            task.task_id, "task_cancelled", None, {"reason": task.error}
+        )
+        await _emit({"event": "task_cancelled", "status": "cancelled", "task_id": task_id})
+        tracer.end_trace(task_id, "cancelled")
+    except asyncio.CancelledError:
+        await db.append_event(
+            task.task_id, "execution_interrupted", None,
+            {"reason": "executor process stopped; checkpoint retained"},
+        )
+        raise
     except Exception as exc:
         logger.error("background_task_error", task_id=task_id, error=str(exc))
         task.status = TaskStatus.FAILED
         task.error = str(exc)
         task.updated_at = datetime.now(timezone.utc)
         await db.save_task(task)
+        await db.finish_execution(task.task_id, ExecutionState.FAILED, error=str(exc))
+        await db.append_event(
+            task.task_id, "task_failed", None, {"error": str(exc)}
+        )
         await _emit({
             "event": "task_failed",
             "error": str(exc),
             "task_id": task_id,
         })
         tracer.end_trace(task_id, "failed")
+
+
+@app.post("/tasks/{task_id}/cancel", status_code=202)
+async def cancel_task(task_id: str) -> dict[str, Any]:
+    task_uuid = UUID(task_id)
+    db: Database = _state["db"]
+    task = await db.get_task(task_uuid)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    execution = await db.get_execution(task_uuid)
+    if not execution or not await db.request_cancellation(task_uuid):
+        raise HTTPException(status_code=409, detail="Task is not queued or running")
+    background = _state.get("running_tasks", {}).get(task_id)
+    cancel_immediately = execution.state == ExecutionState.QUEUED or background is not None
+    if execution.state == ExecutionState.QUEUED and execution.queue_job_id:
+        try:
+            from src.worker.app import celery_app
+            celery_app.control.revoke(execution.queue_job_id, terminate=False)
+        except Exception as exc:
+            logger.warning("queued_job_revoke_failed", task_id=task_id, error=str(exc))
+    if background:
+        background.cancel()
+    if cancel_immediately:
+        task.status = TaskStatus.CANCELLED
+        task.error = "Cancelled by operator"
+        task.updated_at = datetime.now(timezone.utc)
+        await db.save_task(task)
+        await db.finish_execution(task_uuid, ExecutionState.CANCELLED, error=task.error)
+        await db.append_event(task_uuid, "task_cancelled", None, {"reason": task.error})
+    return {"task_id": task_id, "status": "cancellation_requested"}
+
+
+@app.post("/tasks/{task_id}/resume", status_code=202)
+async def resume_task(task_id: str) -> dict[str, Any]:
+    task_uuid = UUID(task_id)
+    db: Database = _state["db"]
+    task = await db.get_task(task_uuid)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status not in {TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.BLOCKED}:
+        raise HTTPException(status_code=409, detail="Only interrupted terminal tasks can resume")
+    orchestrator: Orchestrator = _state["orchestrator"]
+    resumable = getattr(orchestrator, "has_resumable_checkpoint", None)
+    if resumable is None or not await resumable(task_id):
+        raise HTTPException(status_code=409, detail="No unfinished durable checkpoint exists")
+    task.status = TaskStatus.EXECUTING
+    task.error = None
+    task.updated_at = datetime.now(timezone.utc)
+    await db.save_task(task)
+    await db.enqueue_execution(task_uuid, resume=True)
+    await db.append_event(task_uuid, "task_resumed", None, {})
+    await _dispatch_task(task, resume=True)
+    return {"task_id": task_id, "status": "executing", "resumed": True}
 
 
 # ── Combined create-and-run ───────────────────────────────────────────────────
@@ -382,48 +741,24 @@ async def create_and_run_task(req: CreateTaskRequest) -> dict[str, Any]:
     Returns ``task_id`` and ``stream_url`` so the caller can open the SSE
     stream right away without a separate create → run dance.
 
-    Checks the semantic cache first — if a similar task was solved before,
-    returns the cached result immediately without running the agent pipeline.
+    Coding lifecycle results are never served from semantic cache.
     """
-    settings: Settings = _state["settings"]
     db: Database = _state["db"]
-    task = Task(title=req.title, description=req.description, metadata=req.metadata)
-
-    # ── Semantic cache check ─────────────────────────────────────────────────
-    semantic_cache: SemanticTaskCache = _state["semantic_cache"]
-    cached_result = await semantic_cache.get(req.description)
-    if cached_result is not None:
-        task.status = TaskStatus.COMPLETED
-        task.result = cached_result
-        task.updated_at = datetime.now(timezone.utc)
-        await db.save_task(task)
-        await db.append_event(task.task_id, "task_completed", None, {"cache_hit": True})
-        logger.info("semantic_cache_served", task_id=str(task.task_id))
-        return {
-            "task_id": str(task.task_id),
-            "status": task.status.value,
-            "stream_url": f"/tasks/{task.task_id}/stream",
-            "cache_hit": True,
-        }
+    task = await _task_from_request(req)
 
     # ── Normal execution ─────────────────────────────────────────────────────
     await db.save_task(task)
     await db.append_event(task.task_id, "task_created", None, {"title": task.title})
 
+    task = await _prepare_task_workspace(task)
+    if not await db.claim_pending_task(task.task_id):
+        raise HTTPException(status_code=409, detail="Task was already claimed by another request")
     task.status = TaskStatus.EXECUTING
     task.updated_at = datetime.now(timezone.utc)
     await db.save_task(task)
-
-    if settings.celery_enabled:
-        try:
-            from src.worker.tasks import orchestrate_task
-            orchestrate_task.delay(task.model_dump(mode="json"))
-            logger.info("celery_task_dispatched", task_id=str(task.task_id))
-        except Exception as exc:
-            logger.warning("celery_dispatch_failed_falling_back", error=str(exc))
-            asyncio.create_task(_run_orchestrator(task))
-    else:
-        asyncio.create_task(_run_orchestrator(task))
+    await db.enqueue_execution(task.task_id)
+    await db.append_event(task.task_id, "task_started", None, {"title": task.title})
+    await _dispatch_task(task)
 
     return {
         "task_id": str(task.task_id),
@@ -458,7 +793,10 @@ async def stream_task_events(task_id: str) -> StreamingResponse:
         try:
             # If task already finished before we subscribed, flush a terminal event
             current = await db.get_task(UUID(task_id))
-            if current and current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.BLOCKED):
+            if current and current.status in (
+                TaskStatus.COMPLETED, TaskStatus.FAILED,
+                TaskStatus.BLOCKED, TaskStatus.CANCELLED,
+            ):
                 payload = json.dumps({
                     "event": "task_completed",
                     "status": current.status.value,
@@ -475,7 +813,7 @@ async def stream_task_events(task_id: str) -> StreamingResponse:
                     data = json.loads(message["data"])
                     if data.get("event") in ("task_completed", "task_failed"):
                         break
-                    if data.get("status") in ("completed", "failed", "blocked"):
+                    if data.get("status") in ("completed", "failed", "blocked", "cancelled"):
                         break
                 except Exception:
                     pass
@@ -501,7 +839,10 @@ async def stream_task_events(task_id: str) -> StreamingResponse:
                     "task_id": task_id,
                 })
                 yield f"data: {payload}\n\n"
-                if current.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.BLOCKED):
+                if current.status in (
+                    TaskStatus.COMPLETED, TaskStatus.FAILED,
+                    TaskStatus.BLOCKED, TaskStatus.CANCELLED,
+                ):
                     break
 
     generator = _redis_stream() if redis else _poll_stream()
@@ -516,21 +857,38 @@ async def stream_task_events(task_id: str) -> StreamingResponse:
 
 @app.post("/rag/ingest")
 async def ingest_codebase(req: IngestRequest) -> dict[str, Any]:
-    """Trigger RAG ingestion for a directory path on the server."""
-    pipeline: CodeIngestionPipeline = _state["ingestion"]
+    """Index a configured repository at its exact current Git revision."""
+    repositories: RepositoryService = _state["repositories"]
+    pipeline: RepositoryIndexingPipeline = _state["repository_index"]
+    worktree = None
     try:
-        stats = await pipeline.ingest_directory(req.directory, req.extensions)
+        repository = await repositories.get(req.repository_id)
+        worktree = await repositories.create_worktree(
+            repository.repository_id, uuid4(), repository.head_commit
+        )
+        indexed = await pipeline.index_repository(
+            worktree.path, repository.repository_id, repository.head_commit
+        )
         return {
             "status": "completed",
-            "directory": req.directory,
-            "stats": stats,
+            "repository_id": repository.repository_id,
+            "revision": repository.head_commit,
+            "generation": indexed["generation"],
+            "cache_hit": indexed["cache_hit"],
+            "stats": indexed.get("stats", {}),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-    except FileNotFoundError as exc:
+    except RepositoryError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
-        logger.error("rag_ingest_failed", directory=req.directory, error=str(exc))
+        logger.error("rag_ingest_failed", repository_id=req.repository_id, error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        if worktree is not None:
+            try:
+                await repositories.remove_worktree(worktree)
+            except RepositoryError as exc:
+                logger.warning("rag_worktree_cleanup_failed", error=str(exc))
 
 
 # ── Metrics ───────────────────────────────────────────────────────────────────

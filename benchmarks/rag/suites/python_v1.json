@@ -1,0 +1,1563 @@
+{
+  "schema_version": "1",
+  "suite_id": "python-repository-retrieval-v1",
+  "scope_language": "Python",
+  "description": "Reviewed repository-scoped retrieval questions over four independent immutable Python projects, with repository-disjoint development and held-out splits.",
+  "created_at": "2026-07-13T00:00:00Z",
+  "author": "staff-ai-engineer:codex",
+  "repositories": [
+    {
+      "dataset_id": "httpx-python-retrieval-v1",
+      "repository_id": "rag-eval-httpx-b5addb64",
+      "name": "httpx",
+      "language": "Python",
+      "split": "development",
+      "upstream_url": "https://github.com/encode/httpx.git",
+      "revision": "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+      "tree_sha": "31ba94512339180efacceacc0646b56ee15eba63",
+      "license_spdx": "BSD-3-Clause",
+      "license_path": "LICENSE.md",
+      "license_sha256": "4ec59d544f12b5f539a3a716fd321ac58ccd8030b465221f2c880200cdf28d8d",
+      "checkout_directory": "workspace/rag-eval-repositories/httpx",
+      "questions": [
+        {
+          "question_id": "httpx-ssl-context",
+          "query": "Where are certificate files, client certificates, and environment trust configured for TLS?",
+          "taxonomy": "config_dependency",
+          "difficulty": "easy",
+          "rationale": "Grounds TLS configuration in its complete construction routine.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_config.py",
+              "symbol": "create_ssl_context",
+              "qualified_symbol": "create_ssl_context",
+              "start_line": 23,
+              "end_line": 69,
+              "file_sha256": "a4fa7653ec2271f70ab05f8a6111352d876dddee84446788a1767c1a3a372d67",
+              "evidence_sha256": "72025cd79112712b06019f8adfefda2da666aa892477aead46debbed25c6e026"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-header-list",
+          "query": "How are repeated HTTP header values returned, with optional comma splitting?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Covers repeated-header behavior rather than a name-only lookup.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_models.py",
+              "symbol": "get_list",
+              "qualified_symbol": "Headers.get_list",
+              "start_line": 252,
+              "end_line": 272,
+              "file_sha256": "af118b075a5bcece608acbc989b221703935cbea128a4a98ca21a23ff3e860ac",
+              "evidence_sha256": "c8a896e7cff95231c3871cd977c2f35c799c574615df84393b0c2aec25ae8c10"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-status-error",
+          "query": "Where does a response turn non-success status categories into an exception containing its request?",
+          "taxonomy": "symbol_lookup",
+          "difficulty": "easy",
+          "rationale": "Identifies the status-to-exception boundary.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_models.py",
+              "symbol": "raise_for_status",
+              "qualified_symbol": "Response.raise_for_status",
+              "start_line": 794,
+              "end_line": 829,
+              "file_sha256": "af118b075a5bcece608acbc989b221703935cbea128a4a98ca21a23ff3e860ac",
+              "evidence_sha256": "5211434d379ff3a5a85acd2e2cbbf7799bb48129f7839a2d68025b5397a53e09"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-build-request",
+          "query": "How does a client merge base URL, headers, cookies, query parameters, and body inputs into one request?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers the primary request construction data flow.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_client.py",
+              "symbol": "build_request",
+              "qualified_symbol": "BaseClient.build_request",
+              "start_line": 340,
+              "end_line": 389,
+              "file_sha256": "ed717b3ac00debb48d089daeb4dd7fbaf47cb5642ebc4a6e76f3a2fc6cfc0f70",
+              "evidence_sha256": "30899d7e06788df4eafd4defef8e0f63a8414c9bb008a96d8e7744ec9acab34e"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-digest-qop",
+          "query": "How is a supported digest authentication quality-of-protection option selected or rejected?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Grounds Digest qop negotiation behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_auth.py",
+              "symbol": "_resolve_qop",
+              "qualified_symbol": "DigestAuth._resolve_qop",
+              "start_line": 329,
+              "end_line": 340,
+              "file_sha256": "60f0aac5d3c7b9b60c0f5a2bc284636e284a4b1e0f65c0028567dc98841f580b",
+              "evidence_sha256": "53a13ff3b3ac938f048897149bc5fd7f8f1fb053eb71492e3a27a5374a8b6d1e"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-cookie-conflict",
+          "query": "Where is cookie lookup made sensitive to duplicate names across domains and paths?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Targets non-trivial cookie conflict semantics.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_models.py",
+              "symbol": "get",
+              "qualified_symbol": "Cookies.get",
+              "start_line": 1143,
+              "end_line": 1166,
+              "file_sha256": "af118b075a5bcece608acbc989b221703935cbea128a4a98ca21a23ff3e860ac",
+              "evidence_sha256": "1bc5d92c6b2c772159f2663d2c6467e2666c1a010ed9ee1851d3bfe24d9196cf"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-request-encoding",
+          "query": "Which routine chooses among raw content, text, HTML, JSON, form, and multipart request bodies?",
+          "taxonomy": "symbol_lookup",
+          "difficulty": "medium",
+          "rationale": "Locates the central request-body dispatch routine.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_content.py",
+              "symbol": "encode_request",
+              "qualified_symbol": "encode_request",
+              "start_line": 186,
+              "end_line": 218,
+              "file_sha256": "2c61b3ac94d1dcebcde0c6f519554d2d7917247fbaa0a97002db4ef69e70ff28",
+              "evidence_sha256": "6651ed432577431e4bd1617f2c8eab330b2ff249e4ee500e02694fadbf74d8ff"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-url-pattern",
+          "query": "How are proxy URL patterns matched against scheme, host, and port?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Covers proxy pattern matching semantics.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_utils.py",
+              "symbol": "matches",
+              "qualified_symbol": "URLPattern.matches",
+              "start_line": 192,
+              "end_line": 203,
+              "file_sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a",
+              "evidence_sha256": "0b6314d63cc4d0f7090715a22a1962bbc6f23d9b857b01e5ee9fe05e0c6d4c8d"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-timeout-map",
+          "query": "Where is timeout configuration converted into connect, read, write, and pool values?",
+          "taxonomy": "config_dependency",
+          "difficulty": "medium",
+          "rationale": "Grounds the timeout configuration boundary.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_config.py",
+              "symbol": "as_dict",
+              "qualified_symbol": "Timeout.as_dict",
+              "start_line": 132,
+              "end_line": 138,
+              "file_sha256": "a4fa7653ec2271f70ab05f8a6111352d876dddee84446788a1767c1a3a372d67",
+              "evidence_sha256": "cc3e282658b46be302edba2d00569a09e1cb007b52a811f16a826ed459642c32"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-redirect-auth",
+          "query": "How is authorization stripped across origins while cookie headers are rebuilt from the cookie store during redirects, and which tests cover both behaviors?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Connects security-sensitive redirect implementation to its regression test.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_client.py",
+              "symbol": "_redirect_headers",
+              "qualified_symbol": "BaseClient._redirect_headers",
+              "start_line": 546,
+              "end_line": 571,
+              "file_sha256": "ed717b3ac00debb48d089daeb4dd7fbaf47cb5642ebc4a6e76f3a2fc6cfc0f70",
+              "evidence_sha256": "ee31e38c0160b54fc839bb7fbf7058a13aad8d467b1a884026fa697b18987fb7"
+            },
+            {
+              "path": "tests/client/test_redirects.py",
+              "symbol": "test_cross_domain_redirect_with_auth_header",
+              "qualified_symbol": "test_cross_domain_redirect_with_auth_header",
+              "start_line": 266,
+              "end_line": 272,
+              "file_sha256": "6f33382abd2ecff7d92e0842a2540863d00e28c658fe7813e7d76f70aa5d99dd",
+              "evidence_sha256": "71ffb07eae461b119fd36c6862810de6243f8c9514bc916779a0fa70dba74c6d"
+            },
+            {
+              "path": "tests/client/test_redirects.py",
+              "symbol": "test_redirect_cookie_behavior",
+              "qualified_symbol": "test_redirect_cookie_behavior",
+              "start_line": 403,
+              "end_line": 431,
+              "file_sha256": "6f33382abd2ecff7d92e0842a2540863d00e28c658fe7813e7d76f70aa5d99dd",
+              "evidence_sha256": "2350bbd62c2320d541f759874afeb1472178b60782a48438ed4346697010c387"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-auth-streams",
+          "query": "How does authentication adapt one request-response generator to both synchronous and asynchronous streaming bodies?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Requires both protocol adapters that execute the shared authentication flow.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_auth.py",
+              "symbol": "sync_auth_flow",
+              "qualified_symbol": "Auth.sync_auth_flow",
+              "start_line": 62,
+              "end_line": 85,
+              "file_sha256": "60f0aac5d3c7b9b60c0f5a2bc284636e284a4b1e0f65c0028567dc98841f580b",
+              "evidence_sha256": "9f08b0ff604b5a4cd573b5e97fae769d46f7c027d2bf81eb5b01f920db8c07ba"
+            },
+            {
+              "path": "httpx/_auth.py",
+              "symbol": "async_auth_flow",
+              "qualified_symbol": "Auth.async_auth_flow",
+              "start_line": 87,
+              "end_line": 110,
+              "file_sha256": "60f0aac5d3c7b9b60c0f5a2bc284636e284a4b1e0f65c0028567dc98841f580b",
+              "evidence_sha256": "952b06129f88f7b39f045b1786aa3f74ee7654d628d8f0931d9bbf2b259c937a"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-env-proxies",
+          "query": "How do environment proxy variables become the client proxy mount map?",
+          "taxonomy": "cross_file",
+          "difficulty": "hard",
+          "rationale": "Connects environment discovery to client routing configuration.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_utils.py",
+              "symbol": "get_environment_proxies",
+              "qualified_symbol": "get_environment_proxies",
+              "start_line": 30,
+              "end_line": 76,
+              "file_sha256": "fd355ea802afc4990a1ddcfb74579be2cd0b66a41781e1645d281f88704aff5a",
+              "evidence_sha256": "dfefe0682926371085ba1f25446ad872831aa9ed6c8139df36e3a9d3791a4364"
+            },
+            {
+              "path": "httpx/_client.py",
+              "symbol": "_get_proxy_map",
+              "qualified_symbol": "BaseClient._get_proxy_map",
+              "start_line": 239,
+              "end_line": 251,
+              "file_sha256": "ed717b3ac00debb48d089daeb4dd7fbaf47cb5642ebc4a6e76f3a2fc6cfc0f70",
+              "evidence_sha256": "2f6fd8863d60de1f7c7a1e575cb0ed85be24d703556e0e5b70ff4ca7475ca68e"
+            }
+          ]
+        },
+        {
+          "question_id": "httpx-async-stream-close",
+          "query": "How does closing an async response propagate through the bounded stream wrapper to the underlying response stream?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Requires wrapper close propagation and response stream closure.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "httpx/_client.py",
+              "symbol": "aclose",
+              "qualified_symbol": "BoundAsyncStream.aclose",
+              "start_line": 179,
+              "end_line": 182,
+              "file_sha256": "ed717b3ac00debb48d089daeb4dd7fbaf47cb5642ebc4a6e76f3a2fc6cfc0f70",
+              "evidence_sha256": "cec6f43fb454a3edafe169f5044e4ec41af160a16563eb3fc1acb361d7a8ac83"
+            },
+            {
+              "path": "httpx/_models.py",
+              "symbol": "aclose",
+              "qualified_symbol": "Response.aclose",
+              "start_line": 1065,
+              "end_line": 1076,
+              "file_sha256": "af118b075a5bcece608acbc989b221703935cbea128a4a98ca21a23ff3e860ac",
+              "evidence_sha256": "826a885c19b72aa75b0629acf7bee3d9d1911c9e839a912b6d6b70025357eda1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dataset_id": "click-python-retrieval-v1",
+      "repository_id": "rag-eval-click-b67832c2",
+      "name": "click",
+      "language": "Python",
+      "split": "development",
+      "upstream_url": "https://github.com/pallets/click.git",
+      "revision": "b67832c2167e5b0ff6764a8c04a0a9087e697b5a",
+      "tree_sha": "11cef2e55b73d60a3c3df7b2b1eb46c8a7c6178f",
+      "license_spdx": "BSD-3-Clause",
+      "license_path": "LICENSE.txt",
+      "license_sha256": "9a8ad106a394e853bfe21f42f4e72d592819a22805d991b5f3275029292b658d",
+      "checkout_directory": "workspace/rag-eval-repositories/click",
+      "questions": [
+        {
+          "question_id": "click-context-object",
+          "query": "Where does a command context create and store an object when no matching object exists in its parent chain?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Grounds context object creation behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/core.py",
+              "symbol": "ensure_object",
+              "qualified_symbol": "Context.ensure_object",
+              "start_line": 752,
+              "end_line": 759,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "db14b5b7890023ece9ffd3df075f2d1fd13034ce9de41fa1ef3a2d40d98e8d41"
+            }
+          ]
+        },
+        {
+          "question_id": "click-terminal-style",
+          "query": "Which function applies foreground, background, and text attributes using ANSI terminal codes?",
+          "taxonomy": "symbol_lookup",
+          "difficulty": "easy",
+          "rationale": "Locates the public terminal styling implementation.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/termui.py",
+              "symbol": "style",
+              "qualified_symbol": "style",
+              "start_line": 597,
+              "end_line": 721,
+              "file_sha256": "c0b4ef4f752163308e65aa7c4e688a8ca2f50efe94c950ed969d8824a500bf5d",
+              "evidence_sha256": "977c03319afc798af937843477bfa55db85991b8af5f7059d63baf3f2c1dd9a2"
+            }
+          ]
+        },
+        {
+          "question_id": "click-completion-item",
+          "query": "How is a shell completion value packaged with its type and optional help text?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Covers completion item construction.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/shell_completion.py",
+              "symbol": "__init__",
+              "qualified_symbol": "CompletionItem.__init__",
+              "start_line": 88,
+              "end_line": 98,
+              "file_sha256": "41c352c33254e53d938864c9129867fa7252d599bb423d7dc450f8334e6517b6",
+              "evidence_sha256": "ec739ed8b8a2d7e3f83d52457d0f5f429eca393f29b4897f102628320a613631"
+            }
+          ]
+        },
+        {
+          "question_id": "click-command-parse",
+          "query": "How does a command parser consume arguments, report usage errors, and process parameters in invocation order?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers command-level parsing flow.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/core.py",
+              "symbol": "parse_args",
+              "qualified_symbol": "Command.parse_args",
+              "start_line": 1359,
+              "end_line": 1393,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "874c5eafcf31b241b415f1051436c49a210dd1d6732057964b05b66384d6d36e"
+            }
+          ]
+        },
+        {
+          "question_id": "click-group-resolve",
+          "query": "How does a command group normalize a token and locate the matching subcommand?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Targets subcommand resolution semantics.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/core.py",
+              "symbol": "resolve_command",
+              "qualified_symbol": "Group.resolve_command",
+              "start_line": 2060,
+              "end_line": 2084,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "2627395658288fdf18118461a2c26a1b7229a8696e329e09b72b08e93dfad54e"
+            }
+          ]
+        },
+        {
+          "question_id": "click-parameter-result",
+          "query": "How is a parameter value consumed, transformed, recorded with its source, and passed through its callback?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers the parameter processing pipeline.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/core.py",
+              "symbol": "handle_parse_result",
+              "qualified_symbol": "Parameter.handle_parse_result",
+              "start_line": 2719,
+              "end_line": 2805,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "47056089a1a802e4c11c2d24f06f5997a98127018f95df41f7725cf010b83c48"
+            }
+          ]
+        },
+        {
+          "question_id": "click-file-convert",
+          "query": "How does the file parameter type open a path, handle standard streams, and defer cleanup through the context?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Grounds file parameter conversion behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/types.py",
+              "symbol": "convert",
+              "qualified_symbol": "File.convert",
+              "start_line": 926,
+              "end_line": 969,
+              "file_sha256": "d47837f5fe6839d0527524419a7128cfa0db417794171e454e3e9f71d6febba3",
+              "evidence_sha256": "5f88f2ceee0eefaf5a9004af7a6b68d8c11748af1a81ca99c5561dab55cff7f5"
+            }
+          ]
+        },
+        {
+          "question_id": "click-runner-invoke",
+          "query": "How does the testing runner isolate streams, invoke a command, and capture output, exceptions, and return values?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Covers the CLI test execution boundary.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/testing.py",
+              "symbol": "invoke",
+              "qualified_symbol": "CliRunner.invoke",
+              "start_line": 596,
+              "end_line": 739,
+              "file_sha256": "4bd23ea6ca409491f746f6495834282576fe3349eb0042735dc533ad55ec4f7e",
+              "evidence_sha256": "78cbc8bb7d5fa5ecf91942fd52369031bcebe2c0b3a723e84b873283d8fbe7f1"
+            }
+          ]
+        },
+        {
+          "question_id": "click-progress-update",
+          "query": "How does a progress bar advance its position while respecting minimum update steps and current-item rendering?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Targets progress update throttling.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/_termui_impl.py",
+              "symbol": "update",
+              "qualified_symbol": "ProgressBar.update",
+              "start_line": 324,
+              "end_line": 348,
+              "file_sha256": "086760db801e5e28de192cdbbb467bc7773869a6a15458d506911b6e3850e4ae",
+              "evidence_sha256": "cf24e8dda40643e2e095a7956533e4ea243080423a10ee020b64aa692ff89ff6"
+            }
+          ]
+        },
+        {
+          "question_id": "click-context-search-test",
+          "query": "How does a context search parent contexts for a typed object, and which test verifies inherited context objects?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Links typed parent lookup with its behavior test.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/core.py",
+              "symbol": "find_object",
+              "qualified_symbol": "Context.find_object",
+              "start_line": 740,
+              "end_line": 750,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "ab0e215d91974262fc254fd9c76e24a50d9f0ac45edc5cfe125aafd7b36bb52c"
+            },
+            {
+              "path": "tests/test_context.py",
+              "symbol": "test_get_context_objects",
+              "qualified_symbol": "test_get_context_objects",
+              "start_line": 39,
+              "end_line": 59,
+              "file_sha256": "187b7b8f9b1e666af21629c93d69702239b06a8ecd4840b83ede37e7cc32adcf",
+              "evidence_sha256": "7cdfcec7fb1e62804dd21509da9337e40ca702779d5d37fa67026802514db786"
+            }
+          ]
+        },
+        {
+          "question_id": "click-required-prompt-test",
+          "query": "How does prompting repeat conversion and validation until valid input arrives, and which test verifies required prompts?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Connects prompt validation flow to required-input coverage.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/termui.py",
+              "symbol": "prompt",
+              "qualified_symbol": "prompt",
+              "start_line": 132,
+              "end_line": 242,
+              "file_sha256": "c0b4ef4f752163308e65aa7c4e688a8ca2f50efe94c950ed969d8824a500bf5d",
+              "evidence_sha256": "2d9d0901c7f543b7c221924556f4d89ecbcc80e8297dc2a6f4b115d0147142d8"
+            },
+            {
+              "path": "tests/test_termui.py",
+              "symbol": "test_prompt_required_with_required",
+              "qualified_symbol": "test_prompt_required_with_required",
+              "start_line": 954,
+              "end_line": 961,
+              "file_sha256": "006defc04ee5a2c9168316959192d8ae6a8b4669b224ec55efc98e7aa6714398",
+              "evidence_sha256": "5b928260f4e0d0132c9bf4a14f778fa933ac7e9103bf6fdf699485511843dc7d"
+            }
+          ]
+        },
+        {
+          "question_id": "click-shell-completion-flow",
+          "query": "How does top-level shell completion choose a completion class, produce output, and delegate incomplete input to command completion?",
+          "taxonomy": "cross_file",
+          "difficulty": "hard",
+          "rationale": "Requires the entry point, completion engine, and command hook.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/shell_completion.py",
+              "symbol": "shell_complete",
+              "qualified_symbol": "shell_complete",
+              "start_line": 19,
+              "end_line": 55,
+              "file_sha256": "41c352c33254e53d938864c9129867fa7252d599bb423d7dc450f8334e6517b6",
+              "evidence_sha256": "bde0c84be91e3f78a03a1b455ba3ca0a5a2b89540308fcc80063f9886b55556d"
+            },
+            {
+              "path": "src/click/shell_completion.py",
+              "symbol": "complete",
+              "qualified_symbol": "ShellComplete.complete",
+              "start_line": 314,
+              "end_line": 324,
+              "file_sha256": "41c352c33254e53d938864c9129867fa7252d599bb423d7dc450f8334e6517b6",
+              "evidence_sha256": "8ee393f6adfe137cb849743c7c42d8d10a21b0f4fee55b59cf256122e40d4cb5"
+            },
+            {
+              "path": "src/click/shell_completion.py",
+              "symbol": "get_completions",
+              "qualified_symbol": "ShellComplete.get_completions",
+              "start_line": 292,
+              "end_line": 304,
+              "file_sha256": "41c352c33254e53d938864c9129867fa7252d599bb423d7dc450f8334e6517b6",
+              "evidence_sha256": "fa2a8373aa6200f0731473f6f4b8de3a63c2c54d0301b9da8181d3a8e48b8104"
+            },
+            {
+              "path": "src/click/core.py",
+              "symbol": "shell_complete",
+              "qualified_symbol": "Command.shell_complete",
+              "start_line": 1411,
+              "end_line": 1456,
+              "file_sha256": "ef569e8a4fcb1fa2f5548b06a02d41c32a17eda164dcd3ecae897740c10c7f06",
+              "evidence_sha256": "37cbf0419db1c9651b1a3001eb18e0c97487fca418a47fec6f157228d2782911"
+            }
+          ]
+        },
+        {
+          "question_id": "click-atomic-file-test",
+          "query": "How does opening a file support atomic replacement, and which direct open-file test verifies atomic permissions?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Links atomic opening to direct API coverage.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "src/click/utils.py",
+              "symbol": "open_file",
+              "qualified_symbol": "open_file",
+              "start_line": 375,
+              "end_line": 421,
+              "file_sha256": "a0ecf3298a515efdd687d4c5af4eed348c271c49b0bcb7a2d9ec7d09aaa6e138",
+              "evidence_sha256": "e0f734ec82af03a38d864fabe53460d5f53fe3a794823f6b56f2e2c827d2c7df"
+            },
+            {
+              "path": "tests/test_utils/test_open_file.py",
+              "symbol": "test_open_file_atomic_permissions_existing_file",
+              "qualified_symbol": "test_open_file_atomic_permissions_existing_file",
+              "start_line": 89,
+              "end_line": 102,
+              "file_sha256": "a1f9f813e20007f52aa98ea2116c38d6c1acda4cef7109f69686b1f06e368d25",
+              "evidence_sha256": "7a2cf3b7b952e0f13cc3e61917202f90ad67a9fe6a0804e2513a9a62fc6d73be"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dataset_id": "tenacity-python-retrieval-v1",
+      "repository_id": "rag-eval-tenacity-40fad186",
+      "name": "tenacity",
+      "language": "Python",
+      "split": "held_out",
+      "upstream_url": "https://github.com/jd/tenacity.git",
+      "revision": "40fad186bae14796567ea6786d8701bdd9d79312",
+      "tree_sha": "ee39bf22e562610eb67ced152c68d3dd96a38308",
+      "license_spdx": "Apache-2.0",
+      "license_path": "LICENSE",
+      "license_sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "checkout_directory": "workspace/rag-eval-repositories/tenacity",
+      "questions": [
+        {
+          "question_id": "tenacity-fixed-wait",
+          "query": "Where does a fixed retry wait strategy return the same sleep duration for every attempt?",
+          "taxonomy": "symbol_lookup",
+          "difficulty": "easy",
+          "rationale": "Locates the fixed wait policy behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/wait.py",
+              "symbol": "__call__",
+              "qualified_symbol": "wait_fixed.__call__",
+              "start_line": 55,
+              "end_line": 56,
+              "file_sha256": "42ab6a6f0caaa64d22a280414b09c7b36e8d429889e2d10a187f385f89d71c09",
+              "evidence_sha256": "d9aff906b35d971f04fefaede3426291fcad0305da50e56bea039c71acacf4f0"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-attempt-stop",
+          "query": "How does the attempt-count stop strategy decide that the retry limit has been reached?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Grounds attempt limit semantics.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/stop.py",
+              "symbol": "__call__",
+              "qualified_symbol": "stop_after_attempt.__call__",
+              "start_line": 90,
+              "end_line": 91,
+              "file_sha256": "5e236cdbbe39cc1a0fb5fc588294d067d9f9815ae1c00f4842fe590db2f60f75",
+              "evidence_sha256": "c24122ac71b9aa70ba7177dda4af2d38e980e25533ad1e307a8e1696371601d4"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-next-attempt",
+          "query": "How is retry call state reset and its attempt number advanced before another call?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Covers retry state transition behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "prepare_for_next_attempt",
+              "qualified_symbol": "RetryCallState.prepare_for_next_attempt",
+              "start_line": 618,
+              "end_line": 622,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "b636cfb2ab9d65091b9095018f069593a0201ec015b879502de3acf644f260c6"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-begin",
+          "query": "Where are retry statistics initialized with a start timestamp, attempt count, and idle time?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Grounds retry-run initialization.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "begin",
+              "qualified_symbol": "BaseRetrying.begin",
+              "start_line": 392,
+              "end_line": 397,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "9e38080df1c405a2224fa40f76aae0a278dd675db6ed624f077c50889ffb198d"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-iteration-actions",
+          "query": "How does one retry iteration build and then execute its ordered action list for an attempt?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers action-list construction and execution.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "_begin_iter",
+              "qualified_symbol": "BaseRetrying._begin_iter",
+              "start_line": 424,
+              "end_line": 439,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "6981c198eaf71a6e2143d1cb7e5c4f0d607a7d81d004dc145c83ae0a4ccb38b9"
+            },
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "iter",
+              "qualified_symbol": "BaseRetrying.iter",
+              "start_line": 417,
+              "end_line": 422,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "45ef2a01b4a4b4c75994b0c190aac18bca647ae6defc6694c2f68cb9e7f885d4"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-exception-predicate",
+          "query": "How does an exception-based retry predicate avoid retrying successful outcomes and inspect failed exceptions?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Targets retry predicate semantics.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/retry.py",
+              "symbol": "__call__",
+              "qualified_symbol": "retry_if_exception.__call__",
+              "start_line": 90,
+              "end_line": 99,
+              "file_sha256": "e24e5dbe52c5e7aad4ce97861b00acfa0b4c3e91b0a50872459aaaff3eedc9df",
+              "evidence_sha256": "dd864046182080bd72f2e00d92aff7306d2802dc20a4ca38c4b313d69f9cfc4d"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-result-predicate",
+          "query": "How does a result-based retry predicate inspect successful results while ignoring failed outcomes?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Grounds result predicate behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/retry.py",
+              "symbol": "__call__",
+              "qualified_symbol": "retry_if_result.__call__",
+              "start_line": 194,
+              "end_line": 200,
+              "file_sha256": "e24e5dbe52c5e7aad4ce97861b00acfa0b4c3e91b0a50872459aaaff3eedc9df",
+              "evidence_sha256": "9f358044797b7c49654a523b101679dbde9262d153770a013847deb0dc52b24c"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-exponential-wait",
+          "query": "How is exponential backoff calculated and clamped between configured minimum and maximum waits?",
+          "taxonomy": "config_dependency",
+          "difficulty": "medium",
+          "rationale": "Covers exponential wait configuration.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/wait.py",
+              "symbol": "__call__",
+              "qualified_symbol": "wait_exponential.__call__",
+              "start_line": 204,
+              "end_line": 219,
+              "file_sha256": "42ab6a6f0caaa64d22a280414b09c7b36e8d429889e2d10a187f385f89d71c09",
+              "evidence_sha256": "46a57d9ceabbe63da6c4f1b0d2a798bddfcd73ec60ad54a171f93eeb830245f3"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-delay-stop",
+          "query": "How does elapsed time since the first attempt trigger the stop-after-delay policy?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Grounds elapsed-time stop behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/stop.py",
+              "symbol": "__call__",
+              "qualified_symbol": "stop_after_delay.__call__",
+              "start_line": 107,
+              "end_line": 110,
+              "file_sha256": "5e236cdbbe39cc1a0fb5fc588294d067d9f9815ae1c00f4842fe590db2f60f75",
+              "evidence_sha256": "289c40b97e14112aef53665e35284fed98ea6b2f7ba05876a85d62955fbea28b"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-sync-call-flow",
+          "query": "How does synchronous retry execution record either a returned value or raised exception before choosing the next action?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Requires the call loop and retry-state outcome recording.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "__call__",
+              "qualified_symbol": "Retrying.__call__",
+              "start_line": 517,
+              "end_line": 539,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "43c5ae15f6323e88d5b426abcc9cf3c60fe9225c55c0afec842021e709ae7715"
+            },
+            {
+              "path": "tenacity/__init__.py",
+              "symbol": "set_result",
+              "qualified_symbol": "RetryCallState.set_result",
+              "start_line": 624,
+              "end_line": 628,
+              "file_sha256": "1ee202326ba2c165fbb6373e95b66a09d30de24551fa4a75209f86a1bac8af7a",
+              "evidence_sha256": "f10f95417677b9d652bb5ed34de18942029aa83621b34658a33d89c431931bad"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-async-call-flow",
+          "query": "How are configured retry action callbacks adapted to async callables and then awaited in order?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Connects async action registration with awaited iteration.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/asyncio/__init__.py",
+              "symbol": "_add_action_func",
+              "qualified_symbol": "AsyncRetrying._add_action_func",
+              "start_line": 136,
+              "end_line": 137,
+              "file_sha256": "9324adc4f4595f8b464243a61bb72cb48a7337a45f2a529ee199cddaf29b78df",
+              "evidence_sha256": "4eb62557b21df076ac1af026ec1f25f217b3a68da6ea8318bef2a93aa823aba5"
+            },
+            {
+              "path": "tenacity/asyncio/__init__.py",
+              "symbol": "iter",
+              "qualified_symbol": "AsyncRetrying.iter",
+              "start_line": 158,
+              "end_line": 163,
+              "file_sha256": "9324adc4f4595f8b464243a61bb72cb48a7337a45f2a529ee199cddaf29b78df",
+              "evidence_sha256": "3cbbe1184b7039aaff28bc9e9649918b2051c5f57afad95ac40d04df66a8defb"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-before-delay-test",
+          "query": "How does the stop-before-delay policy avoid starting an attempt that would exceed the time limit, and which test verifies it?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Links predictive delay stopping to its unit test.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/stop.py",
+              "symbol": "__call__",
+              "qualified_symbol": "stop_before_delay.__call__",
+              "start_line": 124,
+              "end_line": 130,
+              "file_sha256": "5e236cdbbe39cc1a0fb5fc588294d067d9f9815ae1c00f4842fe590db2f60f75",
+              "evidence_sha256": "0691f8dcb2d5403768c6bf118cdbf1f5c54e82e62e6d86d4b818e728c95e6cbe"
+            },
+            {
+              "path": "tests/test_tenacity.py",
+              "symbol": "test_stop_before_delay",
+              "qualified_symbol": "TestStopConditions.test_stop_before_delay",
+              "start_line": 255,
+              "end_line": 268,
+              "file_sha256": "1ead8eeee3617d1e25b48807a9ae937836b09fac87aeaf30214ca19c62602305",
+              "evidence_sha256": "bb24aaddde4c8f024cee6ccb907078b9bed609279f6238097aafd0fb9c372e5a"
+            }
+          ]
+        },
+        {
+          "question_id": "tenacity-wait-chain-test",
+          "query": "How does a wait chain choose a strategy by attempt number and reuse its final strategy, and which test verifies the sequence?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Connects chained waits to sequence coverage.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "tenacity/wait.py",
+              "symbol": "__call__",
+              "qualified_symbol": "wait_chain.__call__",
+              "start_line": 112,
+              "end_line": 115,
+              "file_sha256": "42ab6a6f0caaa64d22a280414b09c7b36e8d429889e2d10a187f385f89d71c09",
+              "evidence_sha256": "3c38f3a00dd0f8202104d46b05d3ba2e9b94d6c30a9bf8dc2d1b782650c9c3c9"
+            },
+            {
+              "path": "tests/test_tenacity.py",
+              "symbol": "test_wait_chain",
+              "qualified_symbol": "TestWaitConditions.test_wait_chain",
+              "start_line": 517,
+              "end_line": 533,
+              "file_sha256": "1ead8eeee3617d1e25b48807a9ae937836b09fac87aeaf30214ca19c62602305",
+              "evidence_sha256": "8f21459c638d1309d3e5a71f9e79e07d19f39cc6f8d2270f5ec4911edfc6183f"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dataset_id": "rich-python-retrieval-v1",
+      "repository_id": "rag-eval-rich-9d8f9a37",
+      "name": "rich",
+      "language": "Python",
+      "split": "held_out",
+      "upstream_url": "https://github.com/Textualize/rich.git",
+      "revision": "9d8f9a372cc5916fd4781fec207ced7ddac2f08f",
+      "tree_sha": "93aa807db25b745b28e18bf7f96f8173b564016e",
+      "license_spdx": "MIT",
+      "license_path": "LICENSE",
+      "license_sha256": "deed7c17a4318158190a3ea239cc879a5a50271cebb98ae7025f48fbe58dca15",
+      "checkout_directory": "workspace/rag-eval-repositories/rich",
+      "questions": [
+        {
+          "question_id": "rich-style-parse",
+          "query": "Where is a textual style definition parsed into foreground and background colors, attributes, and a link?",
+          "taxonomy": "symbol_lookup",
+          "difficulty": "easy",
+          "rationale": "Locates style definition parsing.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/style.py",
+              "symbol": "parse",
+              "qualified_symbol": "Style.parse",
+              "start_line": 498,
+              "end_line": 561,
+              "file_sha256": "ca9e13b0d28d3d4c41cada0559fcbb9331361a1ffd4d803b7ecd942d77db9b4d",
+              "evidence_sha256": "e183262ffc20da6230d29678af83df24dcb8901a060de56551a416563cca22a5"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-markup-text",
+          "query": "How is console markup converted into plain text plus styled spans?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Covers markup-to-text construction.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/text.py",
+              "symbol": "from_markup",
+              "qualified_symbol": "Text.from_markup",
+              "start_line": 260,
+              "end_line": 291,
+              "file_sha256": "b7627c88caaec11d015148209be715369df45b1c3933c7c817fa748e2a18455d",
+              "evidence_sha256": "0e06f6acb12153bc6e04f90abd87f7f12301fdfeb9762304e27bf9b4b3d6efad"
+            },
+            {
+              "path": "rich/markup.py",
+              "symbol": "render",
+              "qualified_symbol": "render",
+              "start_line": 106,
+              "end_line": 231,
+              "file_sha256": "6eda6bdbbd412e18824758cd825467bf606923355c35e7d8c1231e5bdb5e0db7",
+              "evidence_sha256": "32aa0fea30886f05bd09868554406534d9a589cf5527d1ef7d9eb7921eccaf76"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-color-parse",
+          "query": "How are named, numbered, hexadecimal, and RGB color strings converted into color objects?",
+          "taxonomy": "behavior",
+          "difficulty": "easy",
+          "rationale": "Grounds color syntax behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/color.py",
+              "symbol": "parse",
+              "qualified_symbol": "Color.parse",
+              "start_line": 433,
+              "end_line": 482,
+              "file_sha256": "dc74942d50e3eea4245d47455afefc24e8926737f2e72d6791c6219dadbde95d",
+              "evidence_sha256": "fe5855642c6a124d20ece41bb5e95d6568ad9744d49305dee8ae34815339d13c"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-console-render",
+          "query": "How does the console repeatedly render nested renderables into validated segments?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers the core render protocol loop.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/console.py",
+              "symbol": "render",
+              "qualified_symbol": "Console.render",
+              "start_line": 1294,
+              "end_line": 1343,
+              "file_sha256": "4533fc66963623a2a21447b501d6f51f8cfee7e14775178093a5e6eb61dc135a",
+              "evidence_sha256": "13855d37d52bec19145f432317e5dd04db455440c7d1c7267c82af6580898dbd"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-console-print",
+          "query": "How does console printing collect renderables, apply layout options, and write the resulting segment buffer?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Grounds the main print pipeline.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/console.py",
+              "symbol": "print",
+              "qualified_symbol": "Console.print",
+              "start_line": 1652,
+              "end_line": 1756,
+              "file_sha256": "4533fc66963623a2a21447b501d6f51f8cfee7e14775178093a5e6eb61dc135a",
+              "evidence_sha256": "5beb7b6d44af688de76c7cad83d9c0de69929b994fda958bbc2fff6ba5a89f2e"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-text-wrap",
+          "query": "How does styled text divide into lines, apply overflow rules, justify, and preserve styles?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Targets text wrapping behavior.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/text.py",
+              "symbol": "wrap",
+              "qualified_symbol": "Text.wrap",
+              "start_line": 1201,
+              "end_line": 1250,
+              "file_sha256": "b7627c88caaec11d015148209be715369df45b1c3933c7c817fa748e2a18455d",
+              "evidence_sha256": "034809139a2935ac38237acd7252a056f9bc7d47f791e460ce068238109319f0"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-table-collapse",
+          "query": "How are flexible table column widths reduced to fit an available maximum width?",
+          "taxonomy": "behavior",
+          "difficulty": "medium",
+          "rationale": "Covers constrained table width allocation.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/table.py",
+              "symbol": "_collapse_widths",
+              "qualified_symbol": "Table._collapse_widths",
+              "start_line": 589,
+              "end_line": 625,
+              "file_sha256": "eb2bfbc0c2d76603ac1a0cc40e9297a5e71740ec1c2c11cd3a7f8c61c6e8d599",
+              "evidence_sha256": "35738dae756ff9186422d7fc8c204002887c881a842dc6cc3c509100f225ea8f"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-segment-crop",
+          "query": "How are rendered segments split into lines, cropped to a width, padded, and terminated?",
+          "taxonomy": "data_flow",
+          "difficulty": "medium",
+          "rationale": "Covers segment line shaping.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/segment.py",
+              "symbol": "split_and_crop_lines",
+              "qualified_symbol": "Segment.split_and_crop_lines",
+              "start_line": 307,
+              "end_line": 351,
+              "file_sha256": "d7b240c386e6b15fcbac9f0f9e123d5c7d8368df9f3843c5fbc9a0c7b8e82c33",
+              "evidence_sha256": "fe330669de629adacaf1d5857e18f4aef4e1264458dd5dbb7dee614b0bb91e95"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-buffer-render",
+          "query": "How does the console turn styled segments into terminal control sequences while respecting color configuration?",
+          "taxonomy": "config_dependency",
+          "difficulty": "medium",
+          "rationale": "Grounds final terminal output rendering.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/console.py",
+              "symbol": "_render_buffer",
+              "qualified_symbol": "Console._render_buffer",
+              "start_line": 2132,
+              "end_line": 2154,
+              "file_sha256": "4533fc66963623a2a21447b501d6f51f8cfee7e14775178093a5e6eb61dc135a",
+              "evidence_sha256": "2270cd04a6619cf3a39f43ec1386ec5b63285390c487ac5b0c6c88c39f012175"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-render-lines-flow",
+          "query": "How does rendering a value become cropped and padded lines of segments at a requested width?",
+          "taxonomy": "cross_file",
+          "difficulty": "hard",
+          "rationale": "Connects console line rendering with segment length adjustment.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/console.py",
+              "symbol": "render_lines",
+              "qualified_symbol": "Console.render_lines",
+              "start_line": 1345,
+              "end_line": 1407,
+              "file_sha256": "4533fc66963623a2a21447b501d6f51f8cfee7e14775178093a5e6eb61dc135a",
+              "evidence_sha256": "31225045657af8342027cc8fbff4d4dc7671d5db41148f8cf84606794ee580be"
+            },
+            {
+              "path": "rich/segment.py",
+              "symbol": "adjust_line_length",
+              "qualified_symbol": "Segment.adjust_line_length",
+              "start_line": 354,
+              "end_line": 396,
+              "file_sha256": "d7b240c386e6b15fcbac9f0f9e123d5c7d8368df9f3843c5fbc9a0c7b8e82c33",
+              "evidence_sha256": "d6da37c470b24ebb473bb008522e03a658eb384d7db399a7af2c2528d775e18d"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-table-width-flow",
+          "query": "How are measured table columns expanded, ratio-distributed, and then collapsed to the console width?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Requires overall width calculation and per-column measurement.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/table.py",
+              "symbol": "_calculate_column_widths",
+              "qualified_symbol": "Table._calculate_column_widths",
+              "start_line": 523,
+              "end_line": 586,
+              "file_sha256": "eb2bfbc0c2d76603ac1a0cc40e9297a5e71740ec1c2c11cd3a7f8c61c6e8d599",
+              "evidence_sha256": "43a83e8eb7f1155aa5b0530114e7c39f07dd48ad95961a3b9775af241ffd359f"
+            },
+            {
+              "path": "rich/table.py",
+              "symbol": "_measure_column",
+              "qualified_symbol": "Table._measure_column",
+              "start_line": 716,
+              "end_line": 753,
+              "file_sha256": "eb2bfbc0c2d76603ac1a0cc40e9297a5e71740ec1c2c11cd3a7f8c61c6e8d599",
+              "evidence_sha256": "fd7da0d3e5b1417750b1a3379a48183b222e6348905fdd2690921987ed159b1c"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-traceback-test",
+          "query": "How is an exception traceback converted into stacks and frames, and which test verifies console exception printing?",
+          "taxonomy": "test_linkage",
+          "difficulty": "hard",
+          "rationale": "Links traceback extraction with public console behavior coverage.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/traceback.py",
+              "symbol": "extract",
+              "qualified_symbol": "Traceback.extract",
+              "start_line": 433,
+              "end_line": 624,
+              "file_sha256": "4d3d3778b2848f95daa57169f6481fd1b07036ea4816b1eab8ac59b70061cfff",
+              "evidence_sha256": "a09a246fdcabd84ae9c48f389dde7b7e7d0ce4ff947434df50fb65ae54a321d3"
+            },
+            {
+              "path": "tests/test_traceback.py",
+              "symbol": "test_print_exception",
+              "qualified_symbol": "test_print_exception",
+              "start_line": 93,
+              "end_line": 100,
+              "file_sha256": "c2c89f7c8b431d8ec92dc5e8ffc1d40c41087033858d08b795964c4ae891ba93",
+              "evidence_sha256": "385834762ba7a639cfe939823daed67f59fa9ce062a5f911e0ad6b0b76d703ec"
+            }
+          ]
+        },
+        {
+          "question_id": "rich-live-refresh-flow",
+          "query": "How does replacing a live renderable optionally trigger refresh, and how does refresh update terminal or notebook output?",
+          "taxonomy": "data_flow",
+          "difficulty": "hard",
+          "rationale": "Requires both live update and refresh stages.",
+          "author": "staff-ai-engineer:codex",
+          "review": {
+            "status": "accepted",
+            "reviewer": "senior-ai-engineer:rag_dataset_reviewer",
+            "reviewed_at": "2026-07-14T01:05:14Z",
+            "notes": "Independently verified against the complete pinned AST evidence interval."
+          },
+          "relevant": [
+            {
+              "path": "rich/live.py",
+              "symbol": "update",
+              "qualified_symbol": "Live.update",
+              "start_line": 230,
+              "end_line": 242,
+              "file_sha256": "50abea2d2b92ccd1c8073e69c51ad4ed23ec9c6e3cbc9271d9330789a1e59a72",
+              "evidence_sha256": "d1e6acea3037f3420022056febb57d9e5736c80b8bcf95a26e4e0c1bf86dea76"
+            },
+            {
+              "path": "rich/live.py",
+              "symbol": "refresh",
+              "qualified_symbol": "Live.refresh",
+              "start_line": 244,
+              "end_line": 276,
+              "file_sha256": "50abea2d2b92ccd1c8073e69c51ad4ed23ec9c6e3cbc9271d9330789a1e59a72",
+              "evidence_sha256": "603db5a8fabb042d56dd1f1937e115ac6c9f296b0a2e63b53948a0ffa59aef95"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

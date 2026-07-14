@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from src.core.models import AgentType, ReviewComment, ReviewResult, Severity
+from src.core.models import AgentType, ReviewComment, Severity
 from src.core.llm import LLMProvider
 from src.tools.registry import ToolRegistry
 from src.rag.retriever import RAGRetriever
@@ -68,9 +68,8 @@ class ReviewAgent(BaseAgent):
             "- MAJOR: Real performance problems you can see in the code.\n"
             "- MINOR: Style, naming, documentation improvements.\n"
             "- NIT: Cosmetic preferences.\n\n"
-            "IMPORTANT: If the task description mentions tests passed or shows passing "
-            "test output, you MUST set approved=true and comments=[] unless you can "
-            "quote the exact buggy line. When in doubt, approve.\n"
+            "Approval must be based on the supplied changed files and requested behavior. "
+            "Do not assume tests passed unless deterministic evidence is provided.\n"
             "Output ONLY the JSON object — no other text."
         )
 
@@ -89,21 +88,42 @@ class ReviewAgent(BaseAgent):
         """
         parsed = self._extract_json(content)
 
-        if parsed is None:
+        if (
+            parsed is None
+            or not isinstance(parsed.get("approved"), bool)
+            or not isinstance(parsed.get("summary"), str)
+            or not isinstance(parsed.get("comments"), list)
+        ):
             return {
                 "type": "review_result",
-                "approved": True,
-                "summary": "Review output could not be parsed; no blockers detected.",
-                "comments": [],
+                "approved": False,
+                "summary": "Review output could not be parsed; approval is unknown.",
+                "comments": [{
+                    "severity": "BLOCKER",
+                    "file": "",
+                    "line": 0,
+                    "comment": "Review produced no valid structured decision.",
+                    "suggestion": "Retry the review or stop with an unverified result.",
+                }],
                 "raw_output": content,
                 "agent": self.agent_type.value,
                 "total_cost_usd": self.total_cost,
             }
 
         comments = self._build_comments(parsed.get("comments", []))
+        if len(comments) != len(parsed["comments"]):
+            return {
+                "type": "review_result",
+                "approved": False,
+                "summary": "Review comments did not match the required schema.",
+                "comments": [{"severity": "BLOCKER", "file": "", "line": 0, "comment": "Review produced invalid structured comments.", "suggestion": "Retry review."}],
+                "raw_output": content,
+                "agent": self.agent_type.value,
+                "total_cost_usd": self.total_cost,
+            }
         has_blockers = any(c.severity == Severity.BLOCKER for c in comments)
 
-        approved = parsed.get("approved", not has_blockers)
+        approved = parsed["approved"]
         if has_blockers:
             approved = False
 

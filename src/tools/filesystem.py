@@ -110,6 +110,18 @@ class FileSystemTools:
                 f"Path '{path}' resolves to '{resolved}' which is outside "
                 f"the workspace '{self.workspace_dir}'"
             )
+        relative_parts = [part.lower() for part in resolved.relative_to(self.workspace_dir).parts]
+        filename = relative_parts[-1] if relative_parts else ""
+        if (
+            any(
+                part in {".env", ".git", ".ssh", ".aws", ".gnupg", "credentials", "secrets"}
+                or part.startswith(".env.")
+                for part in relative_parts
+            )
+            or filename in {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
+            or Path(filename).suffix in {".pem", ".key", ".p12", ".pfx"}
+        ):
+            raise PermissionError("Protected secret or repository metadata path")
         return resolved
 
     # ------------------------------------------------------------------
@@ -159,7 +171,15 @@ class FileSystemTools:
 
     async def read_file(self, file_path: str) -> ToolResult:
         """Read and return the full contents of a file."""
-        resolved = self._validate_path(file_path)
+        try:
+            resolved = self._validate_path(file_path)
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="read_file",
+                success=False,
+                output=None,
+                error=str(exc),
+            )
 
         if not resolved.is_file():
             return ToolResult(
@@ -188,7 +208,15 @@ class FileSystemTools:
 
     async def write_file(self, file_path: str, content: str) -> ToolResult:
         """Write *content* to a file, creating parent directories as needed."""
-        resolved = self._validate_path(file_path)
+        try:
+            resolved = self._validate_path(file_path)
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="write_file",
+                success=False,
+                output=None,
+                error=str(exc),
+            )
 
         try:
             resolved.parent.mkdir(parents=True, exist_ok=True)

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import shlex
+import hashlib
 from pathlib import Path
 from typing import Any
 
 import structlog
 
 from src.core.models import ToolResult
+from src.execution import DockerCommandExecutor
 
 logger = structlog.get_logger(__name__)
 
@@ -17,8 +18,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "run_command",
         "description": (
-            "Execute a shell command in the workspace directory. "
-            "Use for running tests, installing packages, checking syntax."
+            "Execute a shell command in a disposable, network-disabled container. "
+            "Use for running tests and checking syntax with preinstalled tools."
         ),
         "parameters": {
             "type": "object",
@@ -65,10 +66,12 @@ MAX_OUTPUT_CHARS = 50_000  # Truncate extremely large outputs
 
 
 class TerminalTools:
-    """Sandboxed shell command execution for agent tool calls."""
+    """Disposable Docker command execution for agent tool calls."""
 
     def __init__(self, workspace_dir: str) -> None:
         self.workspace_dir = str(Path(workspace_dir).resolve())
+        Path(self.workspace_dir).mkdir(parents=True, exist_ok=True)
+        self.executor = DockerCommandExecutor(self.workspace_dir)
 
     # ------------------------------------------------------------------
     # Security
@@ -129,7 +132,11 @@ class TerminalTools:
         """
         allowed, reason = self._validate_command(command)
         if not allowed:
-            logger.warning("command_blocked", command=command, reason=reason)
+            logger.warning(
+                "command_blocked",
+                command_hash=hashlib.sha256(command.encode()).hexdigest()[:16],
+                reason=reason,
+            )
             return ToolResult(
                 tool_name="run_command",
                 success=False,
@@ -137,80 +144,19 @@ class TerminalTools:
                 error=f"Command blocked: {reason}",
             )
 
-        # Clamp timeout to a reasonable range
-        timeout = max(1, min(timeout, 300))
-
-        logger.info("run_command", command=command, timeout=timeout)
-
-        try:
-            process = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.workspace_dir,
-            )
-
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=timeout,
-                )
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-                return ToolResult(
-                    tool_name="run_command",
-                    success=False,
-                    output=None,
-                    error=f"Command timed out after {timeout}s",
-                )
-
-            stdout = stdout_bytes.decode("utf-8", errors="replace")
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
-
-            # Truncate massive outputs
-            if len(stdout) > MAX_OUTPUT_CHARS:
-                stdout = stdout[:MAX_OUTPUT_CHARS] + "\n... [output truncated]"
-            if len(stderr) > MAX_OUTPUT_CHARS:
-                stderr = stderr[:MAX_OUTPUT_CHARS] + "\n... [output truncated]"
-
-            combined = ""
-            if stdout:
-                combined += stdout
-            if stderr:
-                if combined:
-                    combined += "\n"
-                combined += f"[stderr]\n{stderr}"
-
-            exit_code = process.returncode
-            success = exit_code == 0
-
-            logger.info(
-                "command_complete",
-                command=command,
-                exit_code=exit_code,
-                stdout_len=len(stdout),
-                stderr_len=len(stderr),
-            )
-
-            return ToolResult(
-                tool_name="run_command",
-                success=success,
-                output=combined if combined else "(no output)",
-                error=f"Exit code: {exit_code}" if not success else None,
-            )
-
-        except FileNotFoundError:
-            return ToolResult(
-                tool_name="run_command",
-                success=False,
-                output=None,
-                error=f"Shell not found or command not executable: {shlex.split(command)[0] if command else command}",
-            )
-        except OSError as exc:
-            return ToolResult(
-                tool_name="run_command",
-                success=False,
-                output=None,
-                error=f"OS error running command: {exc}",
-            )
+        command_hash = hashlib.sha256(command.encode()).hexdigest()[:16]
+        logger.info("run_command", command_hash=command_hash, timeout=timeout)
+        result = await asyncio.to_thread(self.executor.execute, command, timeout)
+        logger.info(
+            "command_complete",
+            command_hash=command_hash,
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            backend=result.backend,
+        )
+        return ToolResult(
+            tool_name="run_command",
+            success=result.success,
+            output=result.model_dump(mode="json"),
+            error=result.error,
+        )

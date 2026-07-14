@@ -41,19 +41,23 @@ class CodingAgent(BaseAgent):
     @property
     def system_prompt(self) -> str:
         return (
-            "You are an expert software engineer. Write clean, production-quality code.\n\n"
-            "You are an expert software engineer. Implement exactly what is asked.\n\n"
-            "RULES (follow strictly):\n"
-            "1. Call write_file FIRST with the complete file content.\n"
-            "   - Python tasks: write solution.py\n"
-            "   - Web tasks: write index.html with real HTML/CSS/JS — NOT a Python script\n"
-            "2. For browser tasks: after write_file, call run_command to start the server, "
-            "then call navigate and screenshot tools.\n"
-            "3. Always output the full implementation — never output placeholder text.\n"
-            "4. Maximum 5 tool calls total.\n\n"
+            "You are a senior software engineer implementing a scoped repository change.\n\n"
+            "RULES:\n"
+            "1. Follow the supplied execution plan and repository conventions.\n"
+            "2. Inspect relevant existing files before editing them.\n"
+            "3. Use only the provided scoped tools such as write_file for changes and "
+            "run_command for commands.\n"
+            "   Supply a stable idempotency_key when repeating the same write.\n"
+            "   Deletion, moves, a narrow GitHub file commit, and browser navigation may "
+            "pause for explicit human approval; never claim they ran while pending or denied.\n"
+            "4. Implement the complete behavior and add or update meaningful tests.\n"
+            "5. Run the narrowest relevant test command before reporting completion.\n"
+            "6. Never claim a file was changed unless a tool call actually changed it.\n"
+            "7. Do not create placeholder implementations or unrelated files.\n\n"
+            "Use type hints and concise docstrings when they improve the repository API.\n\n"
             "End your response with:\n"
-            "## Files Created\n"
-            "- filename: one-line description\n\n"
+            "## Files Changed\n"
+            "- repository/relative/path: one-line description\n\n"
             "## Summary\n"
             "One sentence."
         )
@@ -66,17 +70,10 @@ class CodingAgent(BaseAgent):
             "list_directory",
             "search_files",
             "run_command",
-            # GitHub MCP
-            "get_authenticated_user",
-            "create_repo",
-            "push_workspace_files",
+            "delete_file",
+            "move_file",
             "create_or_update_file",
-            "get_repo_info",
-            # Playwright MCP
             "navigate",
-            "screenshot",
-            "get_page_title",
-            "get_text",
         ]
 
     # ------------------------------------------------------------------
@@ -89,7 +86,9 @@ class CodingAgent(BaseAgent):
         Extracts *Files Created*, *Design Decisions*, and *Summary*
         sections from the markdown the LLM produces.
         """
-        files_created = self._extract_section(content, "Files Created")
+        files_created = self._extract_section(content, "Files Changed")
+        if not files_created:
+            files_created = self._extract_section(content, "Files Created")
         design_decisions = self._extract_section(content, "Design Decisions")
         summary = self._extract_section(content, "Summary")
 

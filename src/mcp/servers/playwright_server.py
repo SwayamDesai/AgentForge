@@ -12,17 +12,18 @@ Exposes tools:
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.execution import DockerCommandExecutor
 
 mcp = FastMCP("playwright")
 
 _workspace: Path = Path("./workspace").resolve()
 _browser: object | None = None
 _page: object | None = None
+_executor: DockerCommandExecutor | None = None
 
 
 # ── Browser lifecycle ─────────────────────────────────────────────────────────
@@ -148,21 +149,25 @@ def run_playwright_test(test_file: str) -> dict[str, object]:
         test_file: Path to the test file relative to the workspace root.
     """
     test_path = (_workspace / test_file).resolve()
+    try:
+        relative_test_path = test_path.relative_to(_workspace)
+    except ValueError:
+        return {"passed": False, "output": "Test file is outside the workspace"}
     if not test_path.is_file():
         return {"passed": False, "output": f"Test file not found: {test_file}"}
-
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", str(test_path), "-v", "--tb=short"],
-        capture_output=True,
-        text=True,
-        cwd=str(_workspace),
+    if _executor is None:
+        return {"passed": False, "output": "Container executor is not initialized"}
+    result = _executor.execute(
+        f"python -m pytest {relative_test_path.as_posix()} -v --tb=short",
         timeout=120,
     )
     return {
-        "passed": result.returncode == 0,
-        "return_code": result.returncode,
+        "passed": result.success,
+        "return_code": result.exit_code,
         "stdout": result.stdout[-4000:],
         "stderr": result.stderr[-2000:],
+        "timed_out": result.timed_out,
+        "backend": result.backend,
     }
 
 
@@ -171,4 +176,5 @@ def run_playwright_test(test_file: str) -> dict[str, object]:
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         _workspace = Path(sys.argv[1]).resolve()
+    _executor = DockerCommandExecutor(_workspace)
     mcp.run(transport="stdio")

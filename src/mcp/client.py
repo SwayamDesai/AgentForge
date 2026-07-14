@@ -22,6 +22,7 @@ It implements the same interface as ToolRegistry so agents work with either.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -56,6 +57,7 @@ class MCPClientManager:
         self._tools: dict[str, tuple[Any, Any]] = {}
         # tool_name -> anthropic-style schema dict
         self._schemas: dict[str, dict[str, Any]] = {}
+        self._errlog, self._owns_errlog = _subprocess_errlog()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -70,7 +72,7 @@ class MCPClientManager:
             name="filesystem",
             command=sys.executable,
             args=[str(_SERVERS_DIR / "filesystem_server.py"), workspace],
-            env={"WORKSPACE_DIR": workspace},
+            env={"WORKSPACE_DIR": workspace, **self._execution_env()},
         )
 
         # GitHub — only when a token is configured
@@ -91,7 +93,7 @@ class MCPClientManager:
                 name="playwright",
                 command=sys.executable,
                 args=[str(_SERVERS_DIR / "playwright_server.py"), workspace],
-                env={"WORKSPACE_DIR": workspace},
+                env={"WORKSPACE_DIR": workspace, **self._execution_env()},
             )
             logger.info("mcp_playwright_connected")
         else:
@@ -99,12 +101,62 @@ class MCPClientManager:
 
         logger.info("mcp_ready", total_tools=len(self._tools))
 
+    async def start_filesystem_only(self, workspace: Path) -> None:
+        """Start task-rooted filesystem/terminal and optional browser servers."""
+        task_root = workspace.expanduser().resolve()
+        if not task_root.is_dir():
+            raise ValueError(f"Task workspace does not exist: {task_root}")
+        await self._exit_stack.__aenter__()
+        await self._connect(
+            name="filesystem",
+            command=sys.executable,
+            args=[str(_SERVERS_DIR / "filesystem_server.py"), str(task_root)],
+            env={"WORKSPACE_DIR": str(task_root), **self._execution_env()},
+            required=True,
+        )
+        if self.settings.playwright_enabled:
+            await self._connect(
+                name="playwright",
+                command=sys.executable,
+                args=[str(_SERVERS_DIR / "playwright_server.py"), str(task_root)],
+                env={"WORKSPACE_DIR": str(task_root), **self._execution_env()},
+                # Browser automation is optional; repository tools remain usable
+                # when the local browser runtime is not installed.
+                required=False,
+            )
+
+    async def create_filesystem_scope(self, workspace: Path) -> "TaskToolScope":
+        """Create an independently-lived, task-rooted MCP capability."""
+        manager = MCPClientManager(self.settings)
+        await manager.start_filesystem_only(workspace)
+        return TaskToolScope(manager, workspace, owns_manager=True, external_manager=self)
+
+    def _execution_env(self) -> dict[str, str]:
+        """Serialize only non-secret container policy for the MCP subprocess."""
+        return {
+            "EXECUTION_CONTAINER_IMAGE": self.settings.execution_container_image,
+            "EXECUTION_CPU_LIMIT": str(self.settings.execution_cpu_limit),
+            "EXECUTION_MEMORY_MB": str(self.settings.execution_memory_mb),
+            "EXECUTION_PIDS_LIMIT": str(self.settings.execution_pids_limit),
+            "EXECUTION_TMPFS_MB": str(self.settings.execution_tmpfs_mb),
+            "EXECUTION_MAX_TIMEOUT_SECONDS": str(
+                self.settings.execution_max_timeout_seconds
+            ),
+            "EXECUTION_MAX_OUTPUT_BYTES": str(self.settings.execution_max_output_bytes),
+            "EXECUTION_MAX_CONCURRENCY": str(self.settings.execution_max_concurrency),
+            "EXECUTION_LEASE_DIR": str(
+                self.settings.execution_lease_dir.expanduser().resolve()
+            ),
+        }
+
     async def stop(self) -> None:
         """Disconnect from all MCP servers and shut down subprocesses."""
         try:
             await self._exit_stack.__aexit__(None, None, None)
         except Exception as exc:
             logger.warning("mcp_stop_error", error=str(exc))
+        if self._owns_errlog and not self._errlog.closed:
+            self._errlog.close()
         logger.info("mcp_stopped")
 
     async def __aenter__(self) -> "MCPClientManager":
@@ -147,10 +199,23 @@ class MCPClientManager:
             result = await session.call_tool(tool_name, arguments=arguments)
             # MCP result.content is a list of TextContent / ImageContent
             output: Any = _extract_content(result.content)
+            is_error = bool(getattr(result, "isError", False))
+            if isinstance(output, dict) and output.get("success") is False:
+                is_error = True
+            if is_error:
+                error = output.get("error") if isinstance(output, dict) else str(output)
+                logger.warning(
+                    "mcp_tool_failed",
+                    tool=tool_name,
+                    error_type="remote_tool_error",
+                )
+                return ToolResult(tool_name=tool_name, success=False, output=output, error=error)
             logger.info("mcp_tool_ok", tool=tool_name)
             return ToolResult(tool_name=tool_name, success=True, output=output)
         except Exception as exc:
-            logger.error("mcp_tool_error", tool=tool_name, error=str(exc))
+            logger.error(
+                "mcp_tool_error", tool=tool_name, error_type=type(exc).__name__
+            )
             return ToolResult(
                 tool_name=tool_name,
                 success=False,
@@ -166,19 +231,21 @@ class MCPClientManager:
         command: str,
         args: list[str],
         env: dict[str, str] | None = None,
+        required: bool = False,
     ) -> None:
         """Start a server subprocess and create a persistent MCP session."""
-        import os
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
-        full_env = {**os.environ, **(env or {})}
+        full_env = _sanitized_subprocess_env(env)
 
         params = StdioServerParameters(command=command, args=args, env=full_env)
 
         try:
             read, write = await self._exit_stack.enter_async_context(
-                stdio_client(params)
+                # Celery replaces sys.stderr with LoggingProxy, which cannot be
+                # passed to a subprocess because it has no file descriptor.
+                stdio_client(params, errlog=self._errlog)
             )
             session: Any = await self._exit_stack.enter_async_context(
                 ClientSession(read, write)
@@ -187,6 +254,9 @@ class MCPClientManager:
 
             # Discover tools and register them
             tools_resp = await session.list_tools()
+            duplicates = sorted({tool.name for tool in tools_resp.tools} & self._tools.keys())
+            if duplicates:
+                raise RuntimeError(f"Duplicate MCP tool names: {', '.join(duplicates)}")
             for tool in tools_resp.tools:
                 self._tools[tool.name] = (session, tool)
                 self._schemas[tool.name] = _mcp_tool_to_schema(tool)
@@ -195,116 +265,69 @@ class MCPClientManager:
             logger.info("mcp_server_connected", server=name, tools=len(tools_resp.tools))
 
         except Exception as exc:
-            logger.error("mcp_server_connect_failed", server=name, error=str(exc))
-            # Non-fatal — agent continues without this server's tools
+            logger.error(
+                "mcp_server_connect_failed",
+                server=name,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            if required:
+                raise
+            # Optional integrations are non-fatal.
+
+
+def _subprocess_errlog() -> tuple[Any, bool]:
+    """Return a real file-backed stream suitable for MCP child stderr."""
+    candidate = sys.__stderr__
+    try:
+        if candidate is not None:
+            candidate.fileno()
+            return candidate, False
+    except (AttributeError, OSError, ValueError):
+        pass
+    return open(os.devnull, "w", encoding="utf-8"), True
 
 
 # ── Per-task workspace isolation ─────────────────────────────────────────────
 
 
-class TaskWorkspaceProxy:
-    """Routes filesystem tool calls to a per-task subdirectory.
+class TaskToolScope:
+    """A capability object backed by an MCP server rooted at one task directory.
 
-    Every task gets its own ``workspace/<task_id>/`` directory so files from
-    different tasks never interfere.  Path arguments to filesystem tools are
-    transparently prefixed with ``<task_id>/``; ``push_workspace_files`` is
-    handled locally so GitHub sees clean paths (no task_id prefix in the repo).
-
-    All other tools (GitHub, Playwright) pass through unchanged.
+    This is path isolation, not an OS security sandbox. Commands still require
+    container isolation before this system can safely execute untrusted code.
     """
 
-    _PATH_TOOLS: dict[str, list[str]] = {
-        "read_file": ["file_path"],
-        "write_file": ["file_path"],
-        "list_directory": ["path"],
-        "search_files": ["path"],
-        "move_file": ["source", "destination"],
-        "delete_file": ["file_path"],
-        "screenshot": ["output_path"],
-    }
-
-    def __init__(
-        self,
-        manager: "MCPClientManager",
-        task_id: str,
-        workspace_root: Path,
-    ) -> None:
+    def __init__(self, manager: Any, task_dir: Path, owns_manager: bool = False, external_manager: Any = None) -> None:
         self._manager = manager
-        self._prefix = task_id
-        self._task_dir = (workspace_root / task_id).resolve()
-        self._task_dir.mkdir(parents=True, exist_ok=True)
-        logger.info("task_workspace_created", task_id=task_id, path=str(self._task_dir))
+        self._task_dir = task_dir.resolve()
+        self._owns_manager = owns_manager
+        self._external_manager = external_manager
 
     def get_tool_names(self) -> list[str]:
-        return self._manager.get_tool_names()
+        names = set(self._manager.get_tool_names())
+        if self._external_manager:
+            names.update(self._external_manager.get_tool_names())
+        return sorted(names)
 
     def get_schemas(self, tool_names: list[str] | None = None) -> list[dict[str, Any]]:
-        return self._manager.get_schemas(tool_names)
+        names = tool_names or self.get_tool_names()
+        local = set(self._manager.get_tool_names())
+        schemas = self._manager.get_schemas([name for name in names if name in local])
+        if self._external_manager:
+            schemas += self._external_manager.get_schemas([name for name in names if name not in local])
+        return schemas
 
-    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> "ToolResult":
-        arguments = dict(arguments)
+    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
+        if tool_name in self._manager.get_tool_names():
+            return await self._manager.execute(tool_name, arguments)
+        if self._external_manager:
+            return await self._external_manager.execute(tool_name, arguments)
+        return ToolResult(tool_name=tool_name, success=False, output=None, error="Tool unavailable")
 
-        if tool_name in self._PATH_TOOLS:
-            for arg in self._PATH_TOOLS[tool_name]:
-                if arg in arguments and isinstance(arguments[arg], str):
-                    arguments[arg] = self._prefix_path(arguments[arg])
-                elif arg not in arguments:
-                    # Default missing path args to the task directory so that a
-                    # model omitting the path still scopes to the right workspace.
-                    arguments[arg] = self._prefix
-
-        elif tool_name == "run_command" and "command" in arguments:
-            cmd = arguments["command"].strip()
-            if not cmd.startswith("cd "):
-                arguments["command"] = f"cd {self._task_dir} && {cmd}"
-
-        elif tool_name == "push_workspace_files":
-            return await self._push_task_files(arguments)
-
-        return await self._manager.execute(tool_name, arguments)
-
-    def _prefix_path(self, path: str) -> str:
-        if not path or path in (".", self._prefix):
-            return self._prefix
-        if path.startswith(f"{self._prefix}/"):
-            return path
-        return f"{self._prefix}/{path.lstrip('/')}"
-
-    async def _push_task_files(self, args: dict[str, Any]) -> "ToolResult":
-        """Read files from task workspace and push them without the task_id prefix."""
-        repo_name = args.get("repo_name", "")
-        commit_message = args.get("commit_message", "")
-        branch = args.get("branch", "")
-        file_pattern = args.get("file_pattern", "*.py")
-
-        pushed: list[str] = []
-        failed: list[str] = []
-
-        for path in sorted(self._task_dir.rglob(file_pattern)):
-            if not path.is_file():
-                continue
-            rel = str(path.relative_to(self._task_dir))
-            try:
-                content = path.read_text(encoding="utf-8", errors="replace")
-                result = await self._manager.execute("create_or_update_file", {
-                    "repo_name": repo_name,
-                    "file_path": rel,
-                    "content": content,
-                    "commit_message": commit_message,
-                    "branch": branch,
-                })
-                (pushed if result.success else failed).append(
-                    rel if result.success else f"{rel}: {result.error}"
-                )
-            except Exception as exc:
-                failed.append(f"{rel}: {exc}")
-
-        from src.core.models import ToolResult as _ToolResult
-        return _ToolResult(
-            tool_name="push_workspace_files",
-            success=len(failed) == 0,
-            output={"pushed": pushed, "failed": failed, "total": len(pushed)},
-        )
+    async def close(self) -> None:
+        if self._owns_manager:
+            await self._manager.stop()
 
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
@@ -346,3 +369,23 @@ def _extract_content(content: list[Any]) -> Any:
         except Exception:
             return texts[0]
     return "\n".join(texts)
+
+
+def _sanitized_subprocess_env(
+    explicit: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a minimal MCP subprocess environment with no ambient secrets."""
+    import os
+
+    result = {
+        key: os.environ[key]
+        for key in ("PATH", "PYTHONPATH", "LANG", "LC_ALL")
+        if os.environ.get(key)
+    }
+    result.update(explicit or {})
+    import tempfile
+
+    isolated_home = Path(tempfile.gettempdir()) / "agentforge-mcp-home"
+    isolated_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    result["HOME"] = str(isolated_home)
+    return result

@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import tempfile
 from pathlib import Path
 
 import pytest
 
-from src.core.models import ToolResult
 from src.tools.filesystem import FileSystemTools
-from src.tools.terminal import TerminalTools, BLOCKED_PATTERNS, BLOCKED_PREFIXES
+from src.tools.terminal import TerminalTools
 from src.tools.registry import ToolRegistry
 
 
@@ -46,6 +43,19 @@ class TestFileSystemTools:
         result = await workspace.read_file("../../etc/passwd")
         assert result.success is False
         assert result.error is not None
+
+    @pytest.mark.asyncio
+    async def test_secret_path_and_symlink_alias_blocked(
+        self, workspace: FileSystemTools, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("SECRET=value")
+        (tmp_path / "alias.txt").symlink_to(tmp_path / ".env")
+        direct = await workspace.read_file(".env")
+        alias = await workspace.read_file("alias.txt")
+        key = await workspace.write_file("deploy.pem", "private")
+        assert direct.success is False
+        assert alias.success is False
+        assert key.success is False
 
     @pytest.mark.asyncio
     async def test_list_directory(self, workspace: FileSystemTools, tmp_path: Path) -> None:
@@ -92,7 +102,7 @@ class TestTerminalTools:
     async def test_echo_command(self, terminal: TerminalTools) -> None:
         result = await terminal.run_command("echo hello")
         assert result.success is True
-        assert "hello" in result.output
+        assert "hello" in result.output["stdout"]
 
     @pytest.mark.asyncio
     async def test_python_version(self, terminal: TerminalTools) -> None:
@@ -131,9 +141,20 @@ class TestTerminalTools:
         assert reason is None
 
     @pytest.mark.asyncio
+    async def test_blocked_command_is_not_logged_verbatim(
+        self, terminal: TerminalTools, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        marker = "SENSITIVE_COMMAND_MARKER"
+        result = await terminal.run_command(f"sudo {marker}")
+        assert result.success is False
+        assert marker not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_command_stderr_captured(self, terminal: TerminalTools) -> None:
         result = await terminal.run_command("ls /path/that/does/not/exist/for/real")
         assert result.output is not None
+        assert result.success is False
+        assert result.output["backend"] == "docker"
 
 
 # ── ToolRegistry ──────────────────────────────────────────────────────────────

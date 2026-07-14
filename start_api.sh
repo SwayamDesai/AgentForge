@@ -19,4 +19,4 @@ echo "  Web UI : http://localhost:$PORT/"
 echo "  Docs   : http://localhost:$PORT/docs"
 echo ""
 
-uv run uvicorn src.api.main:app --host 0.0.0.0 --port "$PORT" $RELOAD
+uv run uvicorn src.api.main:app --host 127.0.0.1 --port "$PORT" $RELOAD

@@ -25,9 +25,17 @@ class OrchestratorState(TypedDict, total=False):
     # MemorySaver can checkpoint it without Pydantic serialization issues.
     # Reconstruct with Task(**state["task_data"]) inside nodes.
     task_data: dict[str, Any]
+    original_task_data: dict[str, Any]
+    run_data: dict[str, Any]
 
     plan: list[dict[str, Any]]
     agent_results: Annotated[dict[str, Any], _merge_results]
+    baseline_snapshot: dict[str, str]
+    changed_files: list[dict[str, Any]]
+    verification_evidence: list[dict[str, Any]]
+    action_records: list[dict[str, Any]]
+    acceptance_criteria: list[dict[str, Any]]
+    artifact_digest: Optional[str]
     retry_counts: dict[str, int]
     status: str
     error: Optional[str]

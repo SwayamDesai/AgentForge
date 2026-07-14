@@ -1,27 +1,17 @@
-"""Semantic task result cache backed by Qdrant.
-
-Before running the full 5-agent pipeline, the API checks whether a
-semantically-similar task has already been solved. If the cosine similarity
-between the incoming task description and a cached task exceeds
-SEMANTIC_CACHE_THRESHOLD, the cached result is returned immediately —
-skipping all agent execution and LLM costs.
-
-Cache entries are stored in a dedicated Qdrant collection ("task_cache")
-separate from the RAG codebase collection so the two never interfere.
-
-Embedding model: nomic-embed-text (768 dimensions) — same as the RAG retriever
-so no extra model loading is required.
-"""
+"""Allowlisted semantic cache for read-only summarization/classification only."""
 
 from __future__ import annotations
 
-import json
-from typing import Any, TYPE_CHECKING
-from uuid import uuid4
+import hashlib
+import time
+from typing import TYPE_CHECKING
+from uuid import uuid5, NAMESPACE_URL
+import asyncio
 
 import structlog
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import Distance, VectorParams, PointStruct
+
+from src.core.model_routing import ModelRole
+from src.core.models import LLMResponse
 
 if TYPE_CHECKING:
     from src.core.config import Settings
@@ -29,100 +19,174 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-_EMBEDDING_DIM = 768       # nomic-embed-text output dimension
-_COLLECTION = "task_cache"
 
+class SemanticInferenceCache:
+    """Shared Qdrant cache with mandatory workload and namespace filters."""
 
-class SemanticTaskCache:
-    """Qdrant-backed semantic cache for completed task results.
-
-    Writes happen after every successful orchestrator run.
-    Reads happen before dispatching a new task — cache hit short-circuits
-    the entire pipeline.
-    """
+    _SAFE_ROLES = {ModelRole.SUMMARIZATION, ModelRole.CLASSIFICATION}
 
     def __init__(self, settings: "Settings", llm: "LLMProvider") -> None:
+        from qdrant_client import AsyncQdrantClient
+
         self.settings = settings
         self.llm = llm
-        self.threshold: float = settings.semantic_cache_threshold
-        self._client = QdrantClient(url=settings.qdrant_url)
-        self._ensure_collection()
+        self.collection = settings.semantic_cache_collection
+        self.client = AsyncQdrantClient(url=settings.qdrant_url)
+        self._ready = False
+        self._ready_lock = asyncio.Lock()
+        self.hits = 0
+        self.misses = 0
 
-    # ── Public API ────────────────────────────────────────────────────────────
+    async def _ensure_collection(self) -> None:
+        if self._ready:
+            return
+        async with self._ready_lock:
+            if self._ready:
+                return
+            from qdrant_client.http.models import Distance, VectorParams
+            try:
+                info = await self.client.get_collection(self.collection)
+                configured = info.config.params.vectors
+                size = getattr(configured, "size", None)
+                if size is not None and size != self.settings.embedding_dimension:
+                    raise ValueError("Semantic cache embedding dimension mismatch")
+            except ValueError:
+                raise
+            except Exception:
+                await self.client.create_collection(
+                    collection_name=self.collection,
+                    vectors_config=VectorParams(size=self.settings.embedding_dimension, distance=Distance.COSINE),
+                )
+            self._ready = True
 
-    async def get(self, description: str) -> dict[str, Any] | None:
-        """Return cached result if a similar task was solved before, else None."""
-        if not self.settings.semantic_cache_enabled:
+    async def get(
+        self,
+        *,
+        role: ModelRole,
+        model: str,
+        prompt_version: str,
+        query: str,
+        repository_id: str | None,
+        revision: str | None,
+    ) -> LLMResponse | None:
+        if (
+            not self.settings.semantic_cache_enabled or role not in self._SAFE_ROLES
+            or not repository_id or not revision
+        ):
             return None
-
         try:
-            embedding = await self.llm.embed([description[:500]])
-            if not embedding or not embedding[0]:
-                return None
+            await self._ensure_collection()
+            vector = (await self.llm.embed([query]))[0]
+            from qdrant_client.http.models import FieldCondition, Filter, MatchValue, Range
 
-            results = self._client.query_points(
-                collection_name=_COLLECTION,
-                query=embedding[0],
+            namespace = _namespace(role, model, prompt_version, repository_id, revision)
+            response = await self.client.query_points(
+                collection_name=self.collection,
+                query=vector,
+                query_filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="namespace", match=MatchValue(value=namespace)
+                        ),
+                        FieldCondition(
+                            key="expires_at", range=Range(gt=time.time())
+                        ),
+                    ]
+                ),
                 limit=1,
+                score_threshold=self.settings.semantic_cache_threshold,
                 with_payload=True,
             )
-
-            if not results.points:
+            if not response.points:
+                self.misses += 1
                 return None
-
-            best = results.points[0]
-            if best.score >= self.threshold:
-                cached_desc = (best.payload or {}).get("description", "")[:80]
-                logger.info(
-                    "semantic_cache_hit",
-                    score=round(best.score, 4),
-                    cached_task=cached_desc,
-                )
-                return (best.payload or {}).get("result")
-
-            logger.debug("semantic_cache_miss", best_score=round(best.score, 4))
-            return None
-
+            payload = response.points[0].payload or {}
+            cached = LLMResponse.model_validate(payload.get("response"))
+            if cached.tool_calls:
+                return None
+            self.hits += 1
+            return cached
         except Exception as exc:
-            logger.warning("semantic_cache_get_error", error=str(exc))
+            self.misses += 1
+            logger.warning(
+                "semantic_inference_cache_read_failed",
+                error_type=type(exc).__name__,
+            )
             return None
 
-    async def set(self, description: str, result: dict[str, Any]) -> None:
-        """Store a task result in the cache."""
-        if not self.settings.semantic_cache_enabled:
-            return
-
+    async def set(
+        self,
+        *,
+        role: ModelRole,
+        model: str,
+        prompt_version: str,
+        query: str,
+        response: LLMResponse,
+        repository_id: str | None,
+        revision: str | None,
+    ) -> bool:
+        if (
+            not self.settings.semantic_cache_enabled
+            or role not in self._SAFE_ROLES
+            or response.tool_calls
+            or not repository_id
+            or not revision
+        ):
+            return False
         try:
-            embedding = await self.llm.embed([description[:500]])
-            if not embedding or not embedding[0]:
-                return
+            await self._ensure_collection()
+            vector = (await self.llm.embed([query]))[0]
+            namespace = _namespace(role, model, prompt_version, repository_id, revision)
+            identity = hashlib.sha256(f"{namespace}\0{query}".encode()).hexdigest()
+            from qdrant_client.http.models import PointStruct
 
-            self._client.upsert(
-                collection_name=_COLLECTION,
+            await self.client.upsert(
+                collection_name=self.collection,
                 points=[
                     PointStruct(
-                        id=str(uuid4()),
-                        vector=embedding[0],
-                        payload={"description": description, "result": result},
+                        id=str(uuid5(NAMESPACE_URL, identity)),
+                        vector=vector,
+                        payload={
+                            "namespace": namespace,
+                            "query_hash": identity,
+                            "expires_at": time.time()
+                            + self.settings.semantic_cache_ttl_seconds,
+                            "response": response.model_dump(mode="json"),
+                        },
                     )
                 ],
+                wait=True,
             )
-            logger.info("semantic_cache_stored", description=description[:80])
-
+            return True
         except Exception as exc:
-            logger.warning("semantic_cache_set_error", error=str(exc))
+            logger.warning(
+                "semantic_inference_cache_write_failed",
+                error_type=type(exc).__name__,
+            )
+            return False
 
-    # ── Internal ──────────────────────────────────────────────────────────────
+    async def close(self) -> None:
+        await self.client.close()
 
-    def _ensure_collection(self) -> None:
-        """Create the Qdrant collection if it does not exist yet."""
-        try:
-            existing = {c.name for c in self._client.get_collections().collections}
-            if _COLLECTION not in existing:
-                self._client.create_collection(
-                    collection_name=_COLLECTION,
-                    vectors_config=VectorParams(size=_EMBEDDING_DIM, distance=Distance.COSINE),
-                )
-                logger.info("semantic_cache_collection_created", collection=_COLLECTION)
-        except Exception as exc:
-            logger.warning("semantic_cache_collection_error", error=str(exc))
+
+def _namespace(
+    role: ModelRole,
+    model: str,
+    prompt_version: str,
+    repository_id: str | None,
+    revision: str | None,
+) -> str:
+    raw = "\0".join(
+        [
+            role.value,
+            model,
+            prompt_version,
+            repository_id or "missing",
+            revision or "missing",
+        ]
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# Old task-result cache name intentionally removed: lifecycle results, review
+# approvals, test evidence, artifacts, and generated code are never semantic-cacheable.

@@ -3,7 +3,7 @@
 Commands
 --------
 (interactive)   — main REPL loop for submitting coding tasks
-/ingest <dir>   — ingest a codebase directory into RAG
+/index <repo-id> — index a configured repository snapshot
 /tasks          — list recent tasks
 /status         — system health check
 /quit           — exit
@@ -14,8 +14,6 @@ from __future__ import annotations
 import asyncio
 import sys
 import traceback
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import click
@@ -23,7 +21,6 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
-from rich.text import Text
 
 from src.core.config import Settings
 from src.core.models import Task, TaskStatus
@@ -32,7 +29,9 @@ from src.core.database import Database
 from src.tools.registry import ToolRegistry
 from src.mcp.client import MCPClientManager
 from src.rag.retriever import RAGRetriever
-from src.rag.ingestion import CodeIngestionPipeline
+from src.rag.repository_index import RepositoryIndexingPipeline
+from src.repository.service import RepositoryService
+from uuid import uuid4
 from src.orchestrator.graph import Orchestrator
 
 console = Console()
@@ -45,7 +44,7 @@ _BANNER = """
 """
 
 _COMMANDS = (
-    "[bold cyan]/ingest[/bold cyan] [dim]<dir>[/dim]  — ingest codebase into RAG\n"
+    "[bold cyan]/index[/bold cyan] [dim]<repo-id>[/dim] — index configured repository\n"
     "[bold cyan]/tasks[/bold cyan]         — list recent tasks\n"
     "[bold cyan]/status[/bold cyan]        — system health\n"
     "[bold cyan]/quit[/bold cyan]          — exit"
@@ -64,8 +63,9 @@ class AppState:
         self.mcp = MCPClientManager(self.settings)
         self._fallback_tools = ToolRegistry(str(self.settings.workspace_dir))
         self.tools: Any = self._fallback_tools  # replaced after mcp.start()
-        self.rag = RAGRetriever(self.settings, self.llm)
-        self.ingestion = CodeIngestionPipeline(self.settings, self.llm, self.db)
+        self.rag = RAGRetriever(self.settings, self.llm, self.db)
+        self.repositories = RepositoryService(self.settings)
+        self.repository_index = RepositoryIndexingPipeline(self.settings, self.llm, self.db)
         self.orchestrator: Orchestrator | None = None  # built after mcp.start()
 
     async def init(self) -> None:
@@ -113,13 +113,14 @@ def _print_result(result: dict[str, Any], label: str = "Result") -> None:
             border_style=color,
         ))
 
-    # Files created table
-    if coding and coding.get("files_created"):
-        tbl = Table(title="Files Created", show_header=True)
+    # Deterministically observed changes
+    changed_files = final.get("changed_files", []) if isinstance(final, dict) else []
+    if changed_files:
+        tbl = Table(title="Observed Changes", show_header=True)
         tbl.add_column("Path", style="cyan")
-        tbl.add_column("Description")
-        for f in coding["files_created"]:
-            tbl.add_row(f.get("path", ""), f.get("description", ""))
+        tbl.add_column("Operation")
+        for change in changed_files:
+            tbl.add_row(change.get("path", ""), change.get("operation", ""))
         console.print(tbl)
 
     # Review summary
@@ -279,21 +280,27 @@ async def _repl(state: AppState) -> None:
             _print_tasks(tasks)
             continue
 
-        # ── /ingest <dir> ─────────────────────────────────────────────────────
-        if user_input.lower().startswith("/ingest"):
+        # ── /index <repository-id> ────────────────────────────────────────────
+        if user_input.lower().startswith("/index"):
             parts = user_input.split(maxsplit=1)
             if len(parts) < 2:
-                console.print("[yellow]Usage: /ingest <directory>[/yellow]")
+                console.print("[yellow]Usage: /index <repository-id>[/yellow]")
                 continue
-            directory = parts[1].strip()
+            repository_id = parts[1].strip()
             with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as p:
-                t = p.add_task(f"Ingesting [cyan]{directory}[/cyan]…")
+                t = p.add_task(f"Indexing [cyan]{repository_id}[/cyan]…")
                 try:
-                    stats = await state.ingestion.ingest_directory(directory)
+                    repository = await state.repositories.get(repository_id)
+                    worktree = await state.repositories.create_worktree(
+                        repository_id, uuid4(), repository.head_commit
+                    )
+                    indexed = await state.repository_index.index_repository(
+                        worktree.path, repository_id, repository.head_commit
+                    )
                     p.update(t, description="[green]Done[/green]")
-                    console.print(f"Ingestion complete: {stats}")
+                    console.print(f"Index complete: {indexed['stats']}")
                 except Exception as exc:
-                    console.print(f"[red]Ingestion failed:[/red] {exc}")
+                    console.print(f"[red]Indexing failed:[/red] {exc}")
             continue
 
         # ── Coding task ───────────────────────────────────────────────────────

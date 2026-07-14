@@ -1,4 +1,8 @@
-"""Filesystem MCP server — sandboxed file operations + command execution for agents.
+"""Filesystem MCP server — task-rooted file operations + command execution.
+
+Path resolution prevents file-tool traversal. This process is not an OS
+sandbox: command execution must be containerized before accepting untrusted
+repositories or untrusted users.
 
 Run as a subprocess via stdio transport:
     python src/mcp/servers/filesystem_server.py /path/to/workspace
@@ -13,28 +17,31 @@ from __future__ import annotations
 import fnmatch
 import os
 import shutil
-import subprocess
 import sys
+from typing import Any
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from src.execution import DockerCommandExecutor
 
 # ── Workspace root (passed as CLI arg or env var) ────────────────────────────
 
 _workspace: Path
+_executor: DockerCommandExecutor
 
 
 def _init_workspace() -> None:
-    global _workspace
+    global _workspace, _executor
     if len(sys.argv) > 1:
         _workspace = Path(sys.argv[1]).resolve()
     else:
         _workspace = Path(os.environ.get("WORKSPACE_DIR", "./workspace")).resolve()
     _workspace.mkdir(parents=True, exist_ok=True)
+    _executor = DockerCommandExecutor(_workspace)
 
 
 def _safe(path: str) -> Path:
-    """Resolve *path* relative to workspace; raise if it escapes the sandbox."""
+    """Resolve *path* relative to workspace; reject file-tool traversal."""
     resolved = (_workspace / path).resolve()
     try:
         resolved.relative_to(_workspace)
@@ -42,6 +49,18 @@ def _safe(path: str) -> Path:
         raise PermissionError(
             f"Path '{path}' is outside the workspace '{_workspace}'"
         )
+    relative_parts = [part.lower() for part in resolved.relative_to(_workspace).parts]
+    filename = relative_parts[-1] if relative_parts else ""
+    if (
+        any(
+            part in {".env", ".git", ".ssh", ".aws", ".gnupg", "credentials", "secrets"}
+            or part.startswith(".env.")
+            for part in relative_parts
+        )
+        or filename in {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
+        or Path(filename).suffix in {".pem", ".key", ".p12", ".pfx"}
+    ):
+        raise PermissionError("Protected secret or repository metadata path")
     return resolved
 
 
@@ -166,11 +185,12 @@ _BLOCKED_COMMANDS = ["rm -rf /", "mkfs", "dd if=", ":(){ :|:& };:", "shutdown", 
 
 
 @mcp.tool()
-def run_command(command: str, timeout: int = 60) -> str:
+def run_command(command: str, timeout: int = 60) -> dict[str, Any]:
     """Execute a shell command inside the workspace directory.
 
-    Use for running tests (pytest), checking syntax, or installing packages.
-    Commands run with the workspace as the working directory.
+    Use for running tests (pytest) or checking syntax with preinstalled tools.
+    Commands run in a disposable, network-disabled container with the task
+    workspace mounted at /workspace.
 
     Args:
         command: Shell command to run (e.g. 'pytest test_app.py -v').
@@ -182,21 +202,7 @@ def run_command(command: str, timeout: int = 60) -> str:
     if command.strip().startswith(("sudo ", "su ")):
         raise PermissionError("sudo/su not allowed")
 
-    try:
-        result = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(_workspace),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        output = result.stdout + result.stderr
-        return output[:8000] if len(output) > 8000 else output
-    except subprocess.TimeoutExpired:
-        return f"Command timed out after {timeout}s"
-    except Exception as exc:
-        return f"Error running command: {exc}"
+    return _executor.execute(command, timeout).model_dump(mode="json")
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

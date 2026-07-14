@@ -77,20 +77,42 @@ class SecurityAgent(BaseAgent):
 
     def _parse_output(self, content: str) -> dict[str, Any]:
         parsed = _extract_json(content)
-        if parsed is None:
+        if (
+            parsed is None
+            or not isinstance(parsed.get("passed"), bool)
+            or not isinstance(parsed.get("summary"), str)
+            or not isinstance(parsed.get("findings"), list)
+        ):
             return {
                 "type": "security_report",
-                "passed": True,
-                "summary": "Security report could not be parsed; no blockers detected.",
-                "findings": [],
+                "passed": False,
+                "summary": "Security report could not be parsed; result is unknown.",
+                "findings": [{
+                    "finding_type": "UNVERIFIED",
+                    "severity": "BLOCKER",
+                    "file_path": "",
+                    "line_number": 0,
+                    "description": "Security review produced no valid structured decision.",
+                    "recommendation": "Retry the review or stop with an unverified result.",
+                }],
                 "raw_output": content,
                 "agent": self.agent_type.value,
                 "total_cost_usd": self.total_cost,
             }
 
         findings = _build_findings(parsed.get("findings", []))
+        if len(findings) != len(parsed["findings"]):
+            return {
+                "type": "security_report",
+                "passed": False,
+                "summary": "Security findings did not match the required schema.",
+                "findings": [{"finding_type": "UNVERIFIED", "severity": "BLOCKER", "file_path": "", "line_number": 0, "description": "Security review produced invalid structured findings.", "recommendation": "Retry review."}],
+                "raw_output": content,
+                "agent": self.agent_type.value,
+                "total_cost_usd": self.total_cost,
+            }
         has_blockers = any(f.severity == Severity.BLOCKER for f in findings)
-        passed = parsed.get("passed", not has_blockers)
+        passed = parsed["passed"]
         if has_blockers:
             passed = False
 

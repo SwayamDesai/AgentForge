@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 import structlog
+from pydantic import BaseModel, Field
 
 from src.core.config import Settings
 from src.core.llm import LLMProvider
 from src.core.models import Task
+from src.core.model_routing import ModelRole
+from src.core.run_models import PlanStep, WorkerType
 
 logger = structlog.get_logger(__name__)
 
@@ -22,14 +26,13 @@ Available agents:
 - coding       — writes the implementation code
 - review       — reviews code for correctness, style, and maintainability
 - security     — scans for OWASP Top 10 and security anti-patterns
-- testing      — generates and runs unit tests
-- documentation — produces README and docstrings
+- testing      — verifies the implementation with repository test commands
 
 Given a task, decide WHICH agents are needed and in what order.  Return a JSON
 object with this exact schema:
 
 {
-  "agents_needed": ["coding", "review", "security", "testing", "documentation"],
+  "agents_needed": ["coding", "review", "security", "testing"],
   "steps": [
     {
       "step": 1,
@@ -49,12 +52,24 @@ object with this exact schema:
 
 Rules:
 - coding always runs first
-- review, security, and testing can run in parallel after coding (depends_on: [1])
-- documentation always runs last (depends_on the step numbers of all parallel agents)
-- For simple tasks (single utility function) you may skip security/documentation
-- Always include testing for non-trivial implementations
+- review and security run after coding
+- testing runs only after review and security approve
+- all four lifecycle roles are required; the runtime topology is fixed and fail-closed
 - Output ONLY the JSON object — no surrounding text.
 """
+
+
+class _PlanStepPayload(BaseModel):
+    step: int
+    agent: str
+    description: str = Field(min_length=1)
+    depends_on: list[int] = Field(default_factory=list)
+
+
+class _PlanPayload(BaseModel):
+    agents_needed: list[str]
+    steps: list[_PlanStepPayload]
+    notes: str = ""
 
 
 class TaskPlanner:
@@ -71,31 +86,98 @@ class TaskPlanner:
             {"role": "user", "content": f"Task title: {task.title}\n\nTask description:\n{task.description}"},
         ]
         try:
-            response = await self.llm.generate(messages, model_preference="local")
+            response = await self.llm.generate(
+                messages,
+                model_preference="local",
+                span_name="planning",
+                role=ModelRole.PLANNING,
+                task_id=str(task.task_id),
+                response_model=_PlanPayload,
+            )
             plan_data = _extract_json(response.content)
-            if plan_data and "steps" in plan_data:
+            objectives = _validated_objectives(plan_data)
+            if objectives:
+                plan = _build_plan(task, objectives)
                 logger.info(
                     "plan_created",
                     task_id=str(task.task_id),
-                    steps=len(plan_data["steps"]),
-                    agents=plan_data.get("agents_needed", []),
+                    steps=len(plan),
+                    agents=list(objectives),
                 )
-                return plan_data["steps"]
+                return [step.model_dump(mode="json") for step in plan]
         except Exception as exc:
             logger.warning("planner_error", error=str(exc), task_id=str(task.task_id))
 
         # Fallback: default plan — all agents in standard order
         logger.info("plan_fallback", task_id=str(task.task_id))
-        return _default_plan()
+        return [step.model_dump(mode="json") for step in _default_plan(task)]
 
 
-def _default_plan() -> list[dict[str, Any]]:
+def _default_plan(task: Task) -> list[PlanStep]:
+    return _build_plan(
+        task,
+        {
+            "coding": "Implement the requested behavior and its tests",
+            "review": "Review the observed changes for correctness and maintainability",
+            "security": "Review the observed changes for concrete security defects",
+            "testing": "Run the repository's deterministic test command in isolation",
+        },
+    )
+
+
+def _validated_objectives(plan_data: dict[str, Any] | None) -> dict[str, str] | None:
+    if not isinstance(plan_data, dict) or not isinstance(plan_data.get("steps"), list):
+        return None
+    objectives: dict[str, str] = {}
+    for item in plan_data["steps"]:
+        if not isinstance(item, dict):
+            return None
+        agent = item.get("agent")
+        description = item.get("description")
+        if agent in {"coding", "review", "security", "testing"} and isinstance(
+            description, str
+        ) and description.strip():
+            objectives[agent] = description.strip()
+    return objectives if set(objectives) == {"coding", "review", "security", "testing"} else None
+
+
+def _build_plan(task: Task, objectives: dict[str, str]) -> list[PlanStep]:
+    def identity(name: str):
+        return uuid5(NAMESPACE_URL, f"{task.task_id}:plan:1:{name}")
+
+    coding_id = identity("coding")
+    review_id = identity("review")
+    security_id = identity("security")
     return [
-        {"step": 1, "agent": "coding", "description": "Write the implementation", "depends_on": []},
-        {"step": 2, "agent": "review", "description": "Review the code", "depends_on": [1]},
-        {"step": 3, "agent": "security", "description": "Security scan", "depends_on": [1]},
-        {"step": 4, "agent": "testing", "description": "Write and run tests", "depends_on": [1]},
-        {"step": 5, "agent": "documentation", "description": "Generate documentation", "depends_on": [2, 3, 4]},
+        PlanStep(
+            step_id=coding_id,
+            plan_revision=1,
+            worker=WorkerType.IMPLEMENTER,
+            objective=objectives["coding"],
+            required_capabilities=["read_file", "write_file", "run_command"],
+        ),
+        PlanStep(
+            step_id=review_id,
+            plan_revision=1,
+            worker=WorkerType.REVIEWER,
+            objective=objectives["review"],
+            depends_on=[coding_id],
+        ),
+        PlanStep(
+            step_id=security_id,
+            plan_revision=1,
+            worker=WorkerType.SECURITY,
+            objective=objectives["security"],
+            depends_on=[coding_id],
+        ),
+        PlanStep(
+            step_id=identity("testing"),
+            plan_revision=1,
+            worker=WorkerType.VERIFIER,
+            objective=objectives["testing"],
+            depends_on=[review_id, security_id],
+            required_capabilities=["run_command"],
+        ),
     ]
 
 

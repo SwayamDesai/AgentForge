@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from src.agents.coding import CodingAgent
-from src.core.models import AgentType, LLMResponse, RAGContext, Task, ToolCall, ToolResult
+from src.core.models import LLMResponse, RAGContext, Task, ToolCall, ToolResult
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────

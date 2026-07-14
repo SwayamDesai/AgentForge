@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
-from uuid import UUID
 
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
@@ -50,7 +49,7 @@ async def websocket_task_handler(websocket: WebSocket, task_id: str, redis_url: 
                         data = json.loads(message["data"])
                         await websocket.send_json(data)
                         # Close cleanly when the task reaches a terminal state
-                        if data.get("status") in ("completed", "failed", "blocked"):
+                        if data.get("status") in ("completed", "failed", "blocked", "cancelled"):
                             break
                     except Exception as exc:
                         logger.warning("ws_send_error", error=str(exc))

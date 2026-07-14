@@ -1,6 +1,11 @@
-version: "3.9"
-
 services:
+  executor-image:
+    profiles: ["build-only"]
+    image: agentforge-executor:py312
+    build:
+      context: .
+      dockerfile: docker/executor.Dockerfile
+
   postgres:
     image: postgres:16
     container_name: multiagent_postgres
@@ -20,7 +25,7 @@ services:
     restart: unless-stopped
 
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant:v1.17.1
     container_name: multiagent_qdrant
     ports:
       - "6333:6333"
@@ -28,7 +33,7 @@ services:
     volumes:
       - ./data/qdrant:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:6333/healthz || exit 1"]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -46,23 +51,5 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
-      retries: 5
-    restart: unless-stopped
-
-  rabbitmq:
-    image: rabbitmq:3-management
-    container_name: multiagent_rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: agent
-      RABBITMQ_DEFAULT_PASS: agent_password
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    volumes:
-      - ./data/rabbitmq:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 10s
       retries: 5
     restart: unless-stopped

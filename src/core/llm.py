@@ -1,4 +1,4 @@
-"""Hybrid LLM provider — routes to Ollama (free) or Claude ($) based on config.
+"""Model gateway for local Ollama and optional Groq/Claude providers.
 
 Patterns implemented
 --------------------
@@ -9,13 +9,28 @@ Circuit Breaker  — after 5 failures in 60 s the circuit opens; single test cal
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from collections import deque
 from typing import Any
+from uuid import uuid4
 
 import structlog
+from pydantic import BaseModel, ValidationError
 
+from src.cache.inference import ExactInferenceCache
 from src.core.config import Settings
+from src.core.model_routing import (
+    GenerationOutcome,
+    GenerationRequest,
+    ModelRole,
+    ModelRouter,
+    ProviderName,
+    RouteCandidate,
+    TokenBudgetExceeded,
+    TokenLedger,
+)
 from src.core.models import LLMResponse, ToolCall
 
 logger = structlog.get_logger(__name__)
@@ -63,6 +78,7 @@ class CircuitBreaker:
         self._state = self._CLOSED
         self._failure_times: deque[float] = deque()
         self._opened_at: float = 0.0
+        self._probe_in_flight = False
 
     @property
     def state(self) -> str:
@@ -80,15 +96,20 @@ class CircuitBreaker:
         if self._state == self._OPEN:
             if time.monotonic() - self._opened_at >= self.cooldown_seconds:
                 self._state = self._HALF_OPEN
+                self._probe_in_flight = True
                 logger.info("circuit_breaker_half_open", provider=self.name)
                 return True
             return False
         # HALF_OPEN — only one probe at a time
+        if self._probe_in_flight:
+            return False
+        self._probe_in_flight = True
         return True
 
     def record_success(self) -> None:
         if self._state == self._HALF_OPEN:
             self._state = self._CLOSED
+            self._probe_in_flight = False
             self._failure_times.clear()
             logger.info("circuit_breaker_closed", provider=self.name)
 
@@ -100,12 +121,14 @@ class CircuitBreaker:
         if self._state == self._HALF_OPEN:
             # Probe failed — re-open immediately
             self._state = self._OPEN
+            self._probe_in_flight = False
             self._opened_at = now
             logger.warning("circuit_breaker_reopened", provider=self.name)
             return
 
         if len(self._failure_times) >= self.failure_threshold:
             self._state = self._OPEN
+            self._probe_in_flight = False
             self._opened_at = now
             logger.error(
                 "circuit_breaker_opened",
@@ -128,13 +151,45 @@ class LLMProvider:
         # Lazy-import heavy clients so the module loads fast even without keys
         import ollama as _ollama
         self._ollama_client = _ollama.Client(host=settings.ollama_base_url)
+        self._groq_client = None
+        if settings.is_groq_enabled:
+            from groq import AsyncGroq
+            # Central gateway owns Retry-After, retry budgets, fallback and
+            # telemetry; disable the SDK's hidden retry/sleep loop.
+            self._groq_client = AsyncGroq(api_key=settings.groq_api_key, max_retries=0)
         self._claude_client = None
         if settings.is_claude_enabled:
             import anthropic as _anthropic
             self._claude_client = _anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
         self._ollama_cb = CircuitBreaker("ollama")
+        self._groq_cb = CircuitBreaker("groq")
         self._claude_cb = CircuitBreaker("claude")
+        self.router = ModelRouter(settings)
+        self.token_ledger = TokenLedger(settings.llm_task_token_budget)
+        self.exact_cache = ExactInferenceCache(
+            settings.inference_exact_cache_ttl_seconds,
+            settings.inference_exact_cache_max_entries,
+        )
+        self.semantic_cache: Any = None
+        self._metrics: dict[str, int] = {
+            "provider_calls": 0,
+            "fallbacks": 0,
+            "transient_retries": 0,
+            "exact_cache_hits": 0,
+            "exact_cache_misses": 0,
+            "semantic_cache_hits": 0,
+            "semantic_cache_misses": 0,
+            "estimated_prompt_tokens_saved": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "embedding_texts": 0,
+            "embedding_unique_texts": 0,
+            "embedding_batches": 0,
+            "rate_limit_retries": 0,
+            "rate_limit_exhaustions": 0,
+        }
+        self._task_metrics: dict[str, dict[str, int]] = {}
 
     @property
     def total_cost_usd(self) -> float:
@@ -148,39 +203,362 @@ class LLMProvider:
         tools: list[dict[str, Any]] | None = None,
         model_preference: str = "local",
         span_name: str = "llm_generation",
+        *,
+        role: ModelRole | str | None = None,
+        task_id: str | None = None,
+        response_model: type[BaseModel] | None = None,
+        repository_id: str | None = None,
+        revision: str | None = None,
+        allow_cache: bool = True,
+        _structured_retry: bool = True,
     ) -> LLMResponse:
-        """Generate a completion.
+        """Route a bounded call; legacy preference is accepted but not authoritative."""
+        selected_role = _coerce_role(role, span_name, model_preference)
+        route = self.router.route(selected_role)
+        estimated_input = _estimate_tokens(messages, tools)
+        reservation_input = _token_upper_bound(messages, tools)
+        if estimated_input > self.settings.llm_call_input_token_limit:
+            raise TokenBudgetExceeded(
+                f"Call input exceeds {self.settings.llm_call_input_token_limit} tokens"
+            )
+        task_key = task_id or f"anonymous:{uuid4()}"
+        schema = response_model.model_json_schema() if response_model else None
 
-        model_preference:
-            "local"  — always Ollama (free)
-            "cloud"  — Claude if enabled, else Ollama
-            "best"   — same as "cloud"
-        """
-        use_claude = (
-            model_preference in ("cloud", "best")
-            and self._claude_client is not None
+        if (
+            allow_cache and route.exact_cache_allowed and not tools
+            and repository_id and revision
+        ):
+            for candidate in route.candidates:
+                key = self.exact_cache.key(
+                    provider=candidate.provider.value,
+                    model=candidate.model,
+                    role=selected_role,
+                    prompt_version=self.settings.inference_prompt_version,
+                    messages=messages,
+                    tools=tools,
+                    response_schema=schema,
+                    repository_id=repository_id,
+                    revision=revision,
+                )
+                cached = self.exact_cache.get(selected_role, key)
+                if cached is None:
+                    continue
+                if response_model and not _structured_valid(cached.content, response_model):
+                    continue
+                self._bump("exact_cache_hits", task_key)
+                self._bump("estimated_prompt_tokens_saved", task_key, estimated_input)
+                return cached.model_copy(
+                    update={
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+                        "cost_usd": 0.0,
+                        "metadata": {
+                            **cached.metadata,
+                            "cache": "exact_hit",
+                            "estimated_prompt_tokens_saved": estimated_input,
+                            "role": selected_role.value,
+                        }
+                    }
+                )
+            self._bump("exact_cache_misses", task_key)
+
+        semantic_query = json.dumps(messages, sort_keys=True, default=str)
+        if (
+            allow_cache
+            and route.semantic_cache_allowed
+            and not tools
+            and self.semantic_cache is not None
+        ):
+            for candidate in route.candidates:
+                cached = await self.semantic_cache.get(
+                    role=selected_role,
+                    model=candidate.model,
+                    prompt_version=self.settings.inference_prompt_version,
+                    query=semantic_query,
+                    repository_id=repository_id,
+                    revision=revision,
+                )
+                if cached is None:
+                    continue
+                if response_model and not _structured_valid(cached.content, response_model):
+                    continue
+                self._bump("semantic_cache_hits", task_key)
+                self._bump("estimated_prompt_tokens_saved", task_key, estimated_input)
+                return cached.model_copy(
+                    update={
+                        "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+                        "cost_usd": 0.0,
+                        "metadata": {
+                            **cached.metadata,
+                            "cache": "semantic_hit",
+                            "estimated_prompt_tokens_saved": estimated_input,
+                            "role": selected_role.value,
+                        }
+                    }
+                )
+            self._bump("semantic_cache_misses", task_key)
+
+        response, candidate, fallback_count, retry_count = await self._execute_route(
+            route.candidates, messages, tools, span_name, route.max_output_tokens,
+            route.max_attempts_per_provider, task_key, estimated_input,
+            route.exact_cache_allowed, reservation_input,
         )
 
-        if use_claude:
-            return await self._generate_claude(messages, tools, span_name)
-        return await self._generate_ollama(messages, tools, span_name)
+        if response_model and not _structured_valid(response.content, response_model):
+            if not _structured_retry:
+                raise ValueError("Model response failed the required structured schema")
+            correction = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous response was invalid. Return only JSON matching this schema:\n"
+                        + json.dumps(schema, sort_keys=True)
+                    ),
+                },
+            ]
+            response = await self.generate(
+                correction,
+                tools=None,
+                model_preference=model_preference,
+                span_name=span_name,
+                role=selected_role,
+                task_id=task_key,
+                response_model=response_model,
+                repository_id=repository_id,
+                revision=revision,
+                allow_cache=False,
+                _structured_retry=False,
+            )
+            provider_value = response.metadata.get("provider")
+            if provider_value:
+                candidate = RouteCandidate(
+                    provider=ProviderName(provider_value), model=response.model
+                )
+                fallback_count = int(response.metadata.get("fallback_count", 0))
+                retry_count += int(response.metadata.get("retry_count", 0))
+        response = response.model_copy(
+            update={
+                "metadata": {
+                    **response.metadata,
+                    "role": selected_role.value,
+                    "provider": candidate.provider.value,
+                    "fallback_count": fallback_count,
+                    "retry_count": retry_count,
+                    "cache": "miss",
+                }
+            }
+        )
+        if (
+            allow_cache
+            and route.exact_cache_allowed
+            and not tools
+            and repository_id
+            and revision
+            and (response_model is None or _structured_valid(response.content, response_model))
+        ):
+            key = self.exact_cache.key(
+                provider=candidate.provider.value,
+                model=candidate.model,
+                role=selected_role,
+                prompt_version=self.settings.inference_prompt_version,
+                messages=messages,
+                tools=tools,
+                response_schema=schema,
+                repository_id=repository_id,
+                revision=revision,
+            )
+            self.exact_cache.set(selected_role, key, response)
+        if (
+            allow_cache
+            and route.semantic_cache_allowed
+            and not tools
+            and self.semantic_cache is not None
+        ):
+            await self.semantic_cache.set(
+                role=selected_role,
+                model=response.model,
+                prompt_version=self.settings.inference_prompt_version,
+                query=semantic_query,
+                response=response,
+                repository_id=repository_id,
+                revision=revision,
+            )
+        return response
+
+    async def _execute_route(
+        self,
+        candidates: list[RouteCandidate],
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        span_name: str,
+        max_output_tokens: int,
+        max_attempts: int,
+        task_key: str,
+        estimated_input: int,
+        deterministic: bool,
+        reservation_input: int,
+    ) -> tuple[LLMResponse, RouteCandidate, int, int]:
+        retries = 0
+        last_error: Exception | None = None
+        for candidate_index, candidate in enumerate(candidates):
+            if candidate_index:
+                self._bump("fallbacks", task_key)
+            for attempt in range(max_attempts):
+                reservation = await self.token_ledger.reserve(
+                    task_key, reservation_input, max_output_tokens
+                )
+                try:
+                    self._bump("provider_calls", task_key)
+                    response = await self._call_candidate(
+                        candidate,
+                        messages,
+                        tools,
+                        span_name,
+                        max_output_tokens,
+                        deterministic,
+                    )
+                    input_tokens, output_tokens = _usage_tokens(response.usage)
+                    # Providers sometimes omit usage. Conservative accounting
+                    # prevents a zero-telemetry budget bypass.
+                    input_tokens = input_tokens or estimated_input
+                    output_tokens = output_tokens or _estimate_tokens(
+                        [{"role": "assistant", "content": response.content}], None
+                    )
+                    await self.token_ledger.settle(reservation, input_tokens, output_tokens)
+                    self._bump("input_tokens", task_key, input_tokens)
+                    self._bump("output_tokens", task_key, output_tokens)
+                    self._bump(
+                        "cost_micro_usd", task_key,
+                        int(round(response.cost_usd * 1_000_000)),
+                    )
+                    return response, candidate, candidate_index, retries
+                except Exception as exc:
+                    # A failed network/provider attempt can still consume input
+                    # tokens; charge the conservative prompt estimate.
+                    await self.token_ledger.settle(reservation, estimated_input, 0)
+                    last_error = exc
+                    kind, retry_after = _provider_error(exc)
+                    if kind == "permanent":
+                        raise
+                    if kind != "transient":
+                        raise
+                    if attempt + 1 < max_attempts:
+                        retries += 1
+                        self._bump("transient_retries", task_key)
+                        if _is_rate_limit_error(exc):
+                            self._bump("rate_limit_retries", task_key)
+                        delay = (
+                            retry_after
+                            if retry_after is not None
+                            else self.settings.llm_retry_base_delay_seconds * (2**attempt)
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    break
+        if last_error:
+            if _is_rate_limit_error(last_error):
+                self._bump("rate_limit_exhaustions", task_key)
+            raise last_error
+        raise RuntimeError("No configured model route is available")
+
+    async def _call_candidate(
+        self,
+        candidate: RouteCandidate,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        span_name: str,
+        max_output_tokens: int,
+        deterministic: bool = False,
+    ) -> LLMResponse:
+        if candidate.provider == ProviderName.GROQ:
+            return await self._generate_groq(
+                messages, tools, span_name, candidate.model, max_output_tokens, deterministic
+            )
+        if candidate.provider == ProviderName.CLAUDE:
+            return await self._generate_claude(
+                messages, tools, span_name, candidate.model, max_output_tokens, deterministic
+            )
+        return await self._generate_ollama(
+            messages, tools, span_name, candidate.model, max_output_tokens, deterministic
+        )
+
+    async def generate_batch(
+        self, requests: list[GenerationRequest]
+    ) -> list[GenerationOutcome]:
+        """Run only caller-declared independent requests with bounded concurrency."""
+        semaphore = asyncio.Semaphore(self.settings.llm_batch_max_concurrency)
+
+        async def one(index: int, request: GenerationRequest) -> GenerationOutcome:
+            async with semaphore:
+                try:
+                    response = await self.generate(
+                        request.messages,
+                        request.tools,
+                        span_name=request.span_name,
+                        role=request.role,
+                        task_id=request.task_id,
+                        repository_id=request.repository_id,
+                        revision=request.revision,
+                    )
+                    return GenerationOutcome(index=index, success=True, response=response)
+                except Exception as exc:
+                    return GenerationOutcome(
+                        index=index, success=False, error_type=type(exc).__name__
+                    )
+
+        return await asyncio.gather(
+            *(one(index, request) for index, request in enumerate(requests))
+        )
+
+    def metrics_snapshot(self) -> dict[str, int]:
+        return dict(self._metrics)
+
+    def finish_task_metrics(self, task_id: str) -> dict[str, int]:
+        """Atomically detach process-local counters for one completed task."""
+        return dict(self._task_metrics.pop(task_id, {}))
+
+    def task_metrics_snapshot(self, task_id: str) -> dict[str, int]:
+        """Read in-flight task counters without detaching them."""
+        metrics = dict(self._task_metrics.get(task_id, {}))
+        usage = self.token_ledger.snapshot(task_id)
+        metrics.update(usage.model_dump())
+        return metrics
+
+    def _bump(self, metric: str, task_id: str | None = None, amount: int = 1) -> None:
+        self._metrics[metric] = self._metrics.get(metric, 0) + amount
+        if task_id:
+            counters = self._task_metrics.setdefault(task_id, {})
+            counters[metric] = counters.get(metric, 0) + amount
+
+    def attach_semantic_cache(self, cache: Any) -> None:
+        self.semantic_cache = cache
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """Embed texts using Ollama nomic-embed-text (always free/local)."""
-        embeddings: list[list[float]] = []
-        for text_item in texts:
+        """Embed bounded batches, de-duplicating identical inputs while preserving order."""
+        if not texts:
+            return []
+        unique = list(dict.fromkeys(texts))
+        by_text: dict[str, list[float]] = {}
+        self._metrics["embedding_texts"] += len(texts)
+        self._metrics["embedding_unique_texts"] += len(unique)
+        for start in range(0, len(unique), self.settings.embedding_batch_size):
+            batch = unique[start : start + self.settings.embedding_batch_size]
+            self._metrics["embedding_batches"] += 1
             resp = await asyncio.to_thread(
                 self._ollama_client.embed,
                 model=self.settings.ollama_embed_model,
-                input=text_item,
+                input=batch,
             )
-            embeddings.append(resp["embeddings"][0])
+            batch_embeddings = resp["embeddings"]
+            if len(batch_embeddings) != len(batch):
+                raise ValueError("Embedding provider returned incorrect batch cardinality")
+            by_text.update(zip(batch, batch_embeddings, strict=True))
         logger.info(
             "ollama.embed",
             model=self.settings.ollama_embed_model,
             num_texts=len(texts),
         )
-        return embeddings
+        return [by_text[text] for text in texts]
 
     # ── Ollama backend ────────────────────────────────────────────────────────
 
@@ -206,11 +584,14 @@ class LLMProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         span_name: str = "llm_generation",
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        deterministic: bool = False,
     ) -> LLMResponse:
         if not self._ollama_cb.call_allowed():
             raise CircuitBreakerOpen("Ollama circuit breaker is open — rejecting call")
 
-        model = self.settings.ollama_coding_model
+        model = model or self.settings.ollama_coding_model
         start = time.perf_counter()
         # Flatten any list-format content blocks (produced by _append_tool_interaction)
         # to plain strings that Ollama's chat API can handle.
@@ -219,10 +600,16 @@ class LLMProvider:
             if isinstance(msg.get("content"), list) else msg
             for msg in messages
         ]
-        kwargs: dict[str, Any] = {"model": model, "messages": flat_messages}
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": flat_messages,
+            "options": {
+                "num_predict": max_output_tokens or self.settings.llm_large_output_token_limit,
+                "temperature": 0.0 if deterministic else 0.2,
+            },
+        }
         if tools:
             kwargs["tools"] = self._convert_tools_to_ollama(tools)
-
         try:
             raw = await asyncio.to_thread(self._ollama_client.chat, **kwargs)
         except Exception as exc:
@@ -233,12 +620,14 @@ class LLMProvider:
                 try:
                     raw = await asyncio.to_thread(self._ollama_client.chat, **kwargs)
                 except Exception as exc2:
-                    self._ollama_cb.record_failure()
-                    logger.error("ollama.generate_error", error=str(exc2))
+                    if _provider_error(exc2)[0] == "transient":
+                        self._ollama_cb.record_failure()
+                    logger.error("ollama.generate_error", error_type=type(exc2).__name__)
                     raise
             else:
-                self._ollama_cb.record_failure()
-                logger.error("ollama.generate_error", error=str(exc))
+                if _provider_error(exc)[0] == "transient":
+                    self._ollama_cb.record_failure()
+                logger.error("ollama.generate_error", error_type=type(exc).__name__)
                 raise
 
         self._ollama_cb.record_success()
@@ -315,30 +704,235 @@ class LLMProvider:
                 known_tools.add(t["name"])
 
         calls: list[ToolCall] = []
-        # Scan every '{' position and try to decode a JSON object from there.
-        # raw_decode returns an *absolute* end index into the original string.
-        decoder = json.JSONDecoder()
-        idx = 0
-        while idx < len(content):
-            start = content.find("{", idx)
-            if start == -1:
+        # Qwen-family models may use the human-readable form produced in our
+        # cross-provider conversation history. Parse only the exact wrapper and
+        # only allow tools present in the current capability schema.
+        wrapper = re.compile(r"\[Tool call:\s*([A-Za-z_][A-Za-z0-9_.-]*)\(")
+        stripped = content.strip()
+        position = 0
+        wrapped_calls: list[ToolCall] = []
+        while position < len(stripped):
+            match = wrapper.match(stripped, position)
+            if not match or match.group(1) not in known_tools:
+                wrapped_calls = []
                 break
             try:
-                obj, abs_end = decoder.raw_decode(content, start)
-                if isinstance(obj, dict):
-                    name = obj.get("name") or obj.get("tool", "")
-                    args = (
-                        obj.get("arguments")
-                        or obj.get("parameters")
-                        or obj.get("input")
-                        or {}
-                    )
-                    if name and name in known_tools and isinstance(args, dict):
-                        calls.append(ToolCall(tool_name=name, arguments=args))
-                idx = abs_end
+                arguments, end = json.JSONDecoder().raw_decode(stripped, match.end())
             except (json.JSONDecodeError, ValueError):
-                idx = start + 1
+                wrapped_calls = []
+                break
+            closing = end
+            while closing < len(stripped) and stripped[closing].isspace():
+                closing += 1
+            if not isinstance(arguments, dict) or stripped[closing:closing + 2] != ")]":
+                wrapped_calls = []
+                break
+            wrapped_calls.append(
+                ToolCall(tool_name=match.group(1), arguments=arguments)
+            )
+            position = closing + 2
+            while position < len(stripped) and stripped[position].isspace():
+                position += 1
+        if wrapped_calls and position == len(stripped):
+            calls.extend(wrapped_calls)
+        if calls:
+            return calls
+
+        # Some local Qwen builds emit normal prose followed by one explicit
+        # terminal tool payload. The marker must be a unique heading and the
+        # complete remainder must be valid JSON containing only known tools.
+        tool_sections = list(re.finditer(r"(?m)^# Tools\s*$", stripped))
+        if len(tool_sections) == 1:
+            payload = stripped[tool_sections[0].end():].strip()
+            try:
+                decoded_section = json.loads(payload)
+            except (json.JSONDecodeError, ValueError):
+                return []
+            section_objects = (
+                decoded_section if isinstance(decoded_section, list)
+                else [decoded_section]
+            )
+            for obj in section_objects:
+                if not isinstance(obj, dict):
+                    return []
+                name = obj.get("name") or obj.get("tool", "")
+                args = (
+                    obj.get("arguments")
+                    or obj.get("parameters")
+                    or obj.get("input")
+                    or {}
+                )
+                if name not in known_tools or not isinstance(args, dict):
+                    return []
+                calls.append(ToolCall(tool_name=name, arguments=args))
+            return calls
+
+        # Legacy JSON tool calls are also accepted only when the entire model
+        # response is JSON (optionally in one JSON code fence). This avoids
+        # treating examples or injected prose as executable instructions.
+        json_text = stripped
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL)
+        if fenced:
+            json_text = fenced.group(1)
+        try:
+            decoded = json.loads(json_text)
+        except (json.JSONDecodeError, ValueError):
+            decoded = None
+        objects = decoded if isinstance(decoded, list) else [decoded]
+        for obj in objects:
+            if not isinstance(obj, dict):
+                continue
+            name = obj.get("name") or obj.get("tool", "")
+            args = (
+                obj.get("arguments")
+                or obj.get("parameters")
+                or obj.get("input")
+                or {}
+            )
+            if name and name in known_tools and isinstance(args, dict):
+                calls.append(ToolCall(tool_name=name, arguments=args))
         return calls
+
+    # ── Groq backend ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _convert_messages_to_openai(
+        messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Convert internal/Claude tool blocks to OpenAI-compatible messages."""
+        converted: list[dict[str, Any]] = []
+        for message in messages:
+            role = message["role"]
+            content = message.get("content", "")
+            if isinstance(content, str):
+                converted.append({"role": role, "content": content})
+                continue
+
+            if role == "assistant":
+                text_parts: list[str] = []
+                tool_calls: list[dict[str, Any]] = []
+                for block in content:
+                    if block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
+                    elif block.get("type") == "tool_use":
+                        import json
+                        tool_calls.append({
+                            "id": block["id"],
+                            "type": "function",
+                            "function": {
+                                "name": block["name"],
+                                "arguments": json.dumps(block.get("input", {})),
+                            },
+                        })
+                assistant_message: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "\n".join(text_parts) or None,
+                }
+                if tool_calls:
+                    assistant_message["tool_calls"] = tool_calls
+                converted.append(assistant_message)
+                continue
+
+            # OpenAI-compatible APIs require one role=tool message per result.
+            for block in content:
+                if block.get("type") == "tool_result":
+                    converted.append({
+                        "role": "tool",
+                        "tool_call_id": block["tool_use_id"],
+                        "content": str(block.get("content", "")),
+                    })
+                elif block.get("type") == "text":
+                    converted.append({"role": role, "content": block.get("text", "")})
+        return converted
+
+    async def _generate_groq(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        span_name: str = "llm_generation",
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        deterministic: bool = False,
+    ) -> LLMResponse:
+        """Generate with Groq's OpenAI-compatible chat API."""
+        assert self._groq_client is not None
+
+        if not self._groq_cb.call_allowed():
+            raise CircuitBreakerOpen("Groq circuit breaker is open")
+
+        model = model or self.settings.groq_model
+        api_messages = self._convert_messages_to_openai(messages)
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": api_messages,
+            "max_completion_tokens": max_output_tokens or self.settings.llm_large_output_token_limit,
+            "temperature": 0.0 if deterministic else 0.2,
+        }
+        if tools:
+            kwargs["tools"] = self._convert_tools_to_ollama(tools)
+        if model.startswith("qwen/"):
+            # Groq's Qwen endpoint otherwise spends much of the free-tier TPM
+            # budget on hidden/visible chain-of-thought. Agent tool selection
+            # and schema-constrained lifecycle calls need concise final output.
+            kwargs["reasoning_effort"] = "none"
+            kwargs["reasoning_format"] = "hidden"
+
+        start = time.perf_counter()
+        try:
+            raw = await self._groq_client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            if _provider_error(exc)[0] == "transient":
+                self._groq_cb.record_failure()
+            logger.error("groq.generate_error", model=model, error_type=type(exc).__name__)
+            raise
+
+        self._groq_cb.record_success()
+        elapsed = time.perf_counter() - start
+        message = raw.choices[0].message
+        content = message.content or ""
+        tool_calls: list[ToolCall] = []
+        for tool_call in message.tool_calls or []:
+            import json
+            arguments = tool_call.function.arguments
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = {}
+            tool_calls.append(ToolCall(
+                tool_name=tool_call.function.name,
+                arguments=arguments,
+            ))
+
+        if not tool_calls and content and tools:
+            tool_calls = self._extract_text_tool_calls(content, tools)
+            if tool_calls:
+                content = ""
+
+        usage_obj = getattr(raw, "usage", None)
+        usage = {
+            "prompt_tokens": getattr(usage_obj, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(usage_obj, "completion_tokens", 0) or 0,
+        }
+        logger.info(
+            "groq.generate",
+            model=model,
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            tool_calls=len(tool_calls),
+            elapsed_s=round(elapsed, 3),
+        )
+        if self._tracer:
+            self._tracer.log_generation(
+                span_name, model, messages, content, usage, 0.0, elapsed
+            )
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            model=model,
+            usage=usage,
+            cost_usd=0.0,
+        )
 
     # ── Claude backend ────────────────────────────────────────────────────────
 
@@ -347,13 +941,16 @@ class LLMProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         span_name: str = "llm_generation",
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        deterministic: bool = False,
     ) -> LLMResponse:
         assert self._claude_client is not None
 
         if not self._claude_cb.call_allowed():
             raise CircuitBreakerOpen("Claude circuit breaker is open — falling back to Ollama")
 
-        model = self.settings.claude_model
+        model = model or self.settings.claude_model
         start = time.perf_counter()
 
         system_text: str | None = None
@@ -366,8 +963,9 @@ class LLMProvider:
 
         kwargs: dict[str, Any] = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": max_output_tokens or self.settings.llm_large_output_token_limit,
             "messages": api_messages,
+            "temperature": 0.0 if deterministic else 0.2,
         }
 
         # Prompt caching: mark system prompt as ephemeral so repeated calls
@@ -387,11 +985,10 @@ class LLMProvider:
         try:
             raw = await asyncio.to_thread(self._claude_client.messages.create, **kwargs)
         except Exception as exc:
-            self._claude_cb.record_failure()
-            logger.error("claude.generate_error", error=str(exc))
-            # Fall back to Ollama on Claude failure
-            logger.warning("claude.fallback_to_ollama")
-            return await self._generate_ollama(messages, tools)
+            if _provider_error(exc)[0] == "transient":
+                self._claude_cb.record_failure()
+            logger.error("claude.generate_error", error_type=type(exc).__name__)
+            raise
 
         self._claude_cb.record_success()
         elapsed = time.perf_counter() - start
@@ -462,3 +1059,93 @@ class LLMProvider:
             else:
                 converted.append(tool)
         return converted
+
+
+def _coerce_role(
+    role: ModelRole | str | None, span_name: str, model_preference: str
+) -> ModelRole:
+    if role is not None:
+        try:
+            return role if isinstance(role, ModelRole) else ModelRole(role)
+        except ValueError:
+            return ModelRole.GENERAL
+    mapping = {
+        "planning": ModelRole.PLANNING,
+        "coding": ModelRole.CODING,
+        "review": ModelRole.REVIEW,
+        "security": ModelRole.SECURITY,
+        "summarization": ModelRole.SUMMARIZATION,
+    }
+    return mapping.get(span_name, ModelRole.GENERAL)
+
+
+def _estimate_tokens(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> int:
+    serialized = json.dumps(
+        {"messages": messages, "tools": tools or []}, default=str, separators=(",", ":")
+    )
+    return max(1, (len(serialized) + 3) // 4)
+
+
+def _token_upper_bound(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> int:
+    """Tokenizer-independent upper bound based on canonical UTF-8 bytes."""
+    serialized = json.dumps(
+        {"messages": messages, "tools": tools or []},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return max(1, len(serialized.encode("utf-8")))
+
+
+def _usage_tokens(usage: dict[str, Any]) -> tuple[int, int]:
+    input_tokens = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+    output_tokens = int(
+        usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0
+    )
+    return input_tokens, output_tokens
+
+
+def _structured_valid(content: str, response_model: type[BaseModel]) -> bool:
+    try:
+        response_model.model_validate_json(content)
+        return True
+    except (ValidationError, ValueError):
+        return False
+
+
+def _provider_error(exc: Exception) -> tuple[str, float | None]:
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    retry_after: float | None = None
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", None)
+    if headers:
+        try:
+            retry_after = min(30.0, max(0.0, float(headers.get("retry-after"))))
+        except (TypeError, ValueError):
+            retry_after = None
+    if status in {400, 401, 403, 404, 422}:
+        return "permanent", None
+    if status == 429 or (isinstance(status, int) and 500 <= status <= 599):
+        return "transient", retry_after
+    if isinstance(exc, (TimeoutError, ConnectionError, asyncio.TimeoutError)):
+        return "transient", retry_after
+    name = type(exc).__name__.lower()
+    if any(marker in name for marker in ("timeout", "connection", "ratelimit")):
+        return "transient", retry_after
+    if isinstance(exc, CircuitBreakerOpen):
+        return "transient", None
+    return "permanent", None
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    return status == 429 or "ratelimit" in type(exc).__name__.lower()

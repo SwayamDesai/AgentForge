@@ -1,144 +1,161 @@
 # AgentForge
 
-A multi-agent code generation system where five specialized agents collaborate to write, review, secure, test, and document code. Built on LangGraph with hybrid local/cloud model routing, MCP-based tool integrations, and a production-grade infrastructure layer.
+AgentForge is a repository-level coding agent that inspects a codebase, defines acceptance criteria, creates a minimal patch, verifies it with deterministic tools, and returns an auditable result.
 
-Benchmarked on HumanEval — achieves ~20% improvement over a single-model baseline on complex algorithmic tasks through a parallel review pipeline and fault-tolerant retry loop.
+> **Status:** The repository contains a working trust-focused prototype. Its core coding lifecycle, scoped four-layer memory, PostgreSQL graph checkpoints, recoverable execution control, and focused Python evaluation harness are implemented and tested. Authentication remains future work.
 
----
+## Execution model
 
-## Architecture
+The rebuild uses a hierarchical supervisor-worker state machine:
 
-```
-REST API / WebSocket / CLI
-          │
-    Orchestrator (LangGraph StateGraph)
-          │
-    ┌─────▼──────────────────────────────────┐
-    │  planning → coding → parallel review   │
-    │               ↓                        │
-    │     review · security · testing        │
-    │               ↓                        │
-    │       docs → finalize                  │
-    │  (saga retry loop on blockers)         │
-    └────────────────────────────────────────┘
-          │
-    MCP Servers: filesystem · GitHub · Playwright
-          │
-    RAG (Qdrant) · Episodic Memory · Semantic Cache
-          │
-    PostgreSQL (event sourcing) · Redis · Celery
+```text
+plan -> code -> observed diff -> review/security -> container test -> complete
+              ^                                      |
+              +-------------- bounded repair --------+
 ```
 
-**Model routing (hybrid):**
-- Coding agent → local Ollama (free, `qwen2.5-coder:14b`)
-- Review / Security / Testing / Docs → Claude Haiku API (~$0.001/task)
+One supervisor owns state, routing, budgets, approvals, and termination. Specialized workers receive bounded tasks. A run can be marked `completed` only when every required acceptance criterion has deterministic evidence.
 
----
+Design documents:
 
-## Key Features
+- [Product specification](docs/PRODUCT_SPEC.md)
+- [Target architecture](docs/ARCHITECTURE.md)
+- [Authoritative state model](docs/STATE_MODEL.md)
+- [Evaluation contract](docs/EVALUATION.md)
+- [Rebuild roadmap](docs/ROADMAP.md)
+- [ADR 0001: supervisor-worker state machine](docs/adr/0001-supervisor-state-machine.md)
 
-- **Parallel multi-agent review** — review, security scan, and test execution run concurrently after coding
-- **Saga retry loop** — reviewer feedback is fed back to the coding agent for targeted fixes
-- **Circuit breaker** — per-provider failure tracking with automatic fallback between Ollama and Claude
-- **Semantic + prompt caching** — Qdrant-backed response cache and Anthropic prompt caching to reduce redundant LLM calls
-- **Episodic memory** — vector store of past task outcomes; similar experiences are retrieved and injected as context at runtime
-- **Event sourcing** — every agent action is recorded as an immutable event in PostgreSQL; full task replay supported
-- **MCP integrations** — sandboxed filesystem tools, GitHub repo creation and push, Playwright browser automation for UI testing
-- **Celery task queue** — async execution with Redis broker; tasks survive server restarts
+## Implemented capabilities
 
----
+The current implementation includes:
 
-## Prerequisites
+- a LangGraph workflow with typed planning, coding, observed artifact manifests, review/security, deterministic container testing, and bounded repair;
+- immutable task/repository/revision identity and Pydantic-validated terminal decisions;
+- role-based Groq/local model routing with bounded retries, provider fallback, per-task token reservations, request batching, and cache/token-savings metrics;
+- exact inference caching for scoped read-only summaries/classifications plus repository/revision-scoped semantic caching; coding, planning, review, security, tool calls, and lifecycle results are never cached;
+- allowlisted repository discovery and exact-commit detached Git worktrees;
+- a dedicated filesystem MCP process rooted at each task worktree, wrapped by typed runtime capability governance;
+- least-privilege implementer/read/verifier tool profiles, protected-path and secret controls, command allowlisting, budgets, idempotency, safe read retries, and persisted tool observations;
+- signed, expiring, task/action-bound, one-use human approvals for destructive filesystem operations, narrow GitHub writes, and browser mutations, exposed through a token-free API and local UI;
+- structured command evidence including exit code, stderr, duration, and timeout state;
+- FastAPI, SSE, WebSocket, CLI, and basic web interfaces;
+- PostgreSQL task/event persistence;
+- deterministic repository maps and exact repository/commit-scoped Qdrant retrieval;
+- batched embeddings/vector writes, content-addressed embedding reuse, and scoped retrieval caching;
+- Tree-sitter symbol chunking, dense+BM25 hybrid retrieval, RRF fusion, transparent code-aware reranking, and pinned retrieval evaluations;
+- exact repository/revision-scoped working, episodic, semantic, and procedural memory with verified-only durable writes;
+- Redis caching and event streaming;
+- optional Celery task dispatch;
+- a PostgreSQL execution queue/lease with heartbeats, cancellation, checkpointed resume, and startup recovery of queued or stale work;
+- a local observability dashboard and telemetry API for state, stage, progress/ETA, latency, model/token usage, cache savings, tool outcomes, rate limiting, fallbacks, repairs, approvals, and failures;
+- a paired, governed ten-task Python repository evaluator comparing the full
+  lifecycle to one coding agent while separately recording lifecycle,
+  independently verified artifact and end-to-end success, plus repair, tokens,
+  latency, tool behavior, provider fallback, and rate-limit outcomes.
 
-- **Docker Desktop** running
-- **Ollama** with models pulled:
-  ```bash
-  ollama pull qwen2.5-coder:14b
-  ollama pull nomic-embed-text
-  ```
-- **UV** (`brew install uv`)
-- Optional: Anthropic API key for hybrid mode
+Capabilities remain in the architecture only when integration tests, safety
+requirements, or evaluations justify them.
 
----
+## Development setup
 
-## Quick Start
+Requirements:
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/)
+- Docker Desktop
+- A Groq API key for the recommended free-tier model route
+- Ollama only when using local inference or local embeddings
 
 ```bash
-# 1. Start infrastructure
-docker compose up -d
-
-# 2. Install dependencies
-uv sync
-
-# 3. Configure environment
 cp .env.example .env
-# Set ANTHROPIC_API_KEY and LLM_PROVIDER=hybrid for best results
-
-# 4. Initialise database and vector store
+docker compose up -d
+docker compose --profile build-only build executor-image
+uv sync --locked
 uv run python scripts/setup_db.py
 uv run python scripts/setup_qdrant.py
+uv run pytest
+```
 
-# 5. Start the API
+Set `GROQ_API_KEY` in `.env`, then place or clone repositories beneath
+`./repositories`. AgentForge never discovers repositories outside the configured
+`REPOSITORY_ROOTS` allowlist.
+
+Run the intentionally small paired repository evaluation with:
+
+```bash
+uv run python scripts/evaluate_agents.py
+```
+
+This requires the configured model provider and the local Docker executor image.
+The ten-task default is a realistic regression suite, not a broad performance claim.
+
+Start the API:
+
+```bash
 uv run uvicorn src.api.main:app --reload --port 8000
+```
 
-# Or use the CLI
+Keep the prototype bound to loopback. The API rejects non-loopback clients and
+uses a localhost CORS allowlist; do not expose it through a proxy or public
+interface without authentication and a separately hardened worker boundary.
+
+Agent commands execute in a new disposable Docker container with network access
+disabled, a read-only root filesystem, dropped Linux capabilities, no inherited
+host environment, and explicit CPU, memory, PID, output, concurrency, and wall
+time limits. A cross-process file-lock bulkhead enforces the local concurrency
+budget, while independent in-container deadlines and stale-container reaping
+cover abrupt worker failure. Only the exact task worktree is mounted read/write. The fixed image
+must be built locally before running tasks; missing Docker or a missing image
+fails closed and never falls back to host execution.
+
+Or start the interactive CLI:
+
+```bash
 uv run python cli.py
 ```
 
----
+## Current API surface
 
-## Benchmark
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/health` | Process liveness |
+| `GET` | `/health/ready` | Dependency readiness |
+| `GET` | `/repositories` | List valid repositories under configured roots |
+| `POST` | `/tasks` | Create a task |
+| `POST` | `/tasks/run` | Create and start a task |
+| `POST` | `/tasks/{id}/run` | Start an existing task |
+| `GET` | `/tasks/{id}` | Read task state and result |
+| `GET` | `/tasks/{id}/events` | Read recorded lifecycle events |
+| `GET` | `/tasks/{id}/telemetry` | Read task-level execution, model, cache, tool, and failure telemetry |
+| `POST` | `/tasks/{id}/cancel` | Request cooperative cancellation or revoke queued work |
+| `POST` | `/tasks/{id}/resume` | Resume an interrupted graph from an unfinished durable checkpoint |
+| `GET` | `/tasks/{id}/approvals` | List token-free task-scoped approval requests |
+| `GET` | `/tasks/{id}/stream` | Stream task events with SSE |
+| `WS` | `/ws/tasks/{id}` | Stream task events with WebSocket |
+| `POST` | `/rag/ingest` | Index a configured repository at its exact current commit |
+| `GET` | `/metrics` | Prometheus-format process metrics |
 
-```bash
-# Run HumanEval — multi-agent vs single-model baseline
-uv run python benchmarks/run.py --mode both --direct --n 20 --offset 80
+## Evaluation policy
+
+No performance improvement is claimed until the rebuilt system is compared with single-shot and single-agent baselines on the same pinned tasks, repository revisions, models, budgets, and execution policies. Provider failures and missing artifacts remain in the denominator.
+
+## Repository layout
+
+```text
+src/agents/          prototype worker roles
+src/orchestrator/    LangGraph workflow
+src/core/            configuration, models, database, model gateway
+src/mcp/             MCP client and tool servers
+src/rag/             versioned chunking, atomic indexing, and scoped retrieval
+src/repository/      repository discovery, worktrees, and deterministic intelligence
+src/memory/          typed, scoped four-layer agent memory
+src/api/             REST, SSE, WebSocket, and web UI
+src/worker/          optional Celery execution
+benchmarks/          experimental benchmark harness
+tests/               current unit/API tests
+docs/                authoritative rebuild specification and decisions
 ```
 
-Results are saved to `benchmarks/results/`. The multi-agent pipeline consistently outperforms the single-model baseline on harder problems where the review-and-retry loop catches logical errors and edge cases.
+## Guiding rule
 
----
-
-## UI Testing Demo
-
-```bash
-uv run python run_ui_task.py
-```
-
-Builds a Todo web app, navigates to it in a headless browser, and takes a screenshot — fully automated via the Playwright MCP integration.
-
----
-
-## REST API
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/health` | Liveness check |
-| POST | `/tasks/run` | Submit and execute a task |
-| GET | `/tasks/{id}` | Get task status and result |
-| GET | `/tasks/{id}/events` | Replay full event log |
-| WS | `/ws/tasks/{id}` | Real-time progress stream |
-| GET | `/metrics` | Prometheus metrics |
-
-Interactive docs: `http://localhost:8000/docs`
-
----
-
-## Configuration
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `LLM_PROVIDER` | `hybrid` | `ollama`, `claude`, or `hybrid` |
-| `ANTHROPIC_API_KEY` | — | Claude API key |
-| `OLLAMA_CODING_MODEL` | `qwen2.5-coder:14b` | Local coding model |
-| `CLAUDE_MODEL` | `claude-haiku-4-5-20251001` | Cloud review model |
-| `WORKSPACE_DIR` | `./workspace` | Agent file output directory |
-| `QDRANT_URL` | `http://localhost:6333` | Vector store |
-| `POSTGRES_URL` | `postgresql+asyncpg://...` | Event store |
-| `REDIS_URL` | `redis://localhost:6379` | Cache and task broker |
-| `PLAYWRIGHT_ENABLED` | `true` | Enable browser automation |
-
----
-
-## Stack
-
-Python · LangGraph · FastAPI · Ollama · Anthropic · Qdrant · PostgreSQL · Redis · Celery · Playwright · MCP
+AgentForge optimizes for verified engineering outcomes—not agent count, model-call count, or infrastructure complexity.

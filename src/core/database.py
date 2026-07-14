@@ -5,13 +5,13 @@ Tables
 tasks             — persisted Task records
 task_events       — append-only event store (EVENT SOURCING)
 agent_executions  — per-agent execution logs for observability
-file_hashes       — RAG deduplication (BLOOM FILTER concept)
+repository_indexes — atomically published, immutable RAG snapshot metadata
 """
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -32,6 +32,7 @@ from sqlalchemy.orm import DeclarativeBase
 
 from src.core.config import Settings
 from src.core.models import AgentType, Task, TaskEvent, TaskStatus
+from src.execution.control import ExecutionRecord, ExecutionState
 
 logger = structlog.get_logger(__name__)
 
@@ -87,18 +88,49 @@ class AgentExecutionRow(Base):
     error = Column(Text, nullable=True)
 
 
-class FileHashRow(Base):
-    __tablename__ = "file_hashes"
+class ExecutionRunRow(Base):
+    """One durable queue/control record per task execution."""
 
-    file_path = Column(Text, primary_key=True)
-    content_hash = Column(String(64), nullable=False)
-    last_indexed_at = Column(DateTime(timezone=True), nullable=False)
+    __tablename__ = "execution_runs"
+
+    task_id = Column(PG_UUID(as_uuid=True), primary_key=True)
+    state = Column(String(32), nullable=False, index=True)
+    attempt = Column(Integer, nullable=False, default=0)
+    resume_requested = Column(Boolean, nullable=False, default=False)
+    current_stage = Column(String(64), nullable=True)
+    progress_percent = Column(Float, nullable=False, default=0.0)
+    worker_id = Column(String(128), nullable=True)
+    queue_job_id = Column(String(128), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    heartbeat_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    last_error = Column(Text, nullable=True)
+
+
+class RepositoryIndexRow(Base):
+    """Atomic publication record for one immutable repository index generation."""
+
+    __tablename__ = "repository_indexes"
+
+    generation = Column(String(64), primary_key=True)
+    repository_id = Column(String(64), nullable=False, index=True)
+    revision = Column(String(40), nullable=False, index=True)
+    index_signature = Column(String(128), nullable=False, index=True)
+    status = Column(String(16), nullable=False)
+    point_count = Column(Integer, nullable=False)
+    manifest = Column(JSONB, nullable=False)
+    stats = Column(JSONB, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    ready_at = Column(DateTime(timezone=True), nullable=True)
 
 
 # ── Database manager ──────────────────────────────────────────────────────────
 
 class Database:
     """Async PostgreSQL database manager."""
+
+    supports_distributed_index_lock = True
 
     def __init__(self, settings: Settings) -> None:
         self.engine = create_async_engine(
@@ -121,6 +153,25 @@ class Database:
 
     async def close(self) -> None:
         await self.engine.dispose()
+
+    @asynccontextmanager
+    async def repository_index_lock(self, identity: str):
+        """Serialize one index identity across API/worker processes with PostgreSQL."""
+        connection = await self.engine.connect()
+        try:
+            await connection.execute(
+                text("SELECT pg_advisory_lock(hashtextextended(:identity, 0))"),
+                {"identity": identity},
+            )
+            yield
+        finally:
+            try:
+                await connection.execute(
+                    text("SELECT pg_advisory_unlock(hashtextextended(:identity, 0))"),
+                    {"identity": identity},
+                )
+            finally:
+                await connection.close()
 
     # ── Task CRUD ─────────────────────────────────────────────────────────────
 
@@ -153,6 +204,23 @@ class Database:
                 return None
             return self._row_to_task(row)
 
+    async def claim_pending_task(self, task_id: UUID) -> bool:
+        """Atomically transition one pending task to executing.
+
+        The compare-and-set prevents duplicate API requests or workers from
+        starting two orchestrators against the same worktree.
+        """
+        from sqlalchemy import update
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    update(TaskRow)
+                    .where(TaskRow.id == task_id, TaskRow.status == TaskStatus.PENDING.value)
+                    .values(status=TaskStatus.EXECUTING.value, updated_at=datetime.now(timezone.utc))
+                )
+                return result.rowcount == 1
+
     async def list_tasks(self, skip: int = 0, limit: int = 50) -> list[Task]:
         """Return tasks ordered by created_at descending."""
         from sqlalchemy import select
@@ -164,6 +232,195 @@ class Database:
                 .limit(limit)
             )
             return [self._row_to_task(r) for r in result.scalars()]
+
+    # ── Durable execution queue/control ─────────────────────────────────────
+
+    async def enqueue_execution(self, task_id: UUID, *, resume: bool = False) -> ExecutionRecord:
+        now = datetime.now(timezone.utc)
+        async with self.session_factory() as session:
+            async with session.begin():
+                row = await session.get(ExecutionRunRow, task_id)
+                if row is None:
+                    row = ExecutionRunRow(task_id=task_id, attempt=0)
+                    session.add(row)
+                row.state = ExecutionState.QUEUED.value
+                row.resume_requested = resume
+                row.worker_id = None
+                row.queue_job_id = None
+                row.finished_at = None
+                row.last_error = None
+                row.updated_at = now
+                if not resume:
+                    row.current_stage = None
+                    row.progress_percent = 0.0
+                    row.started_at = None
+                    row.heartbeat_at = None
+            await session.refresh(row)
+            return self._execution_record(row)
+
+    async def claim_execution(self, task_id: UUID, worker_id: str) -> bool:
+        from sqlalchemy import update
+
+        now = datetime.now(timezone.utc)
+        async with self.session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    update(ExecutionRunRow)
+                    .where(
+                        ExecutionRunRow.task_id == task_id,
+                        ExecutionRunRow.state == ExecutionState.QUEUED.value,
+                    )
+                    .values(
+                        state=ExecutionState.RUNNING.value,
+                        attempt=ExecutionRunRow.attempt + 1,
+                        worker_id=worker_id,
+                        started_at=now,
+                        heartbeat_at=now,
+                        updated_at=now,
+                    )
+                )
+                return result.rowcount == 1
+
+    async def set_execution_job(self, task_id: UUID, queue_job_id: str) -> None:
+        from sqlalchemy import update
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(ExecutionRunRow)
+                    .where(ExecutionRunRow.task_id == task_id)
+                    .values(queue_job_id=queue_job_id, updated_at=datetime.now(timezone.utc))
+                )
+
+    async def heartbeat_execution(
+        self, task_id: UUID, stage: str, progress_percent: float
+    ) -> None:
+        from sqlalchemy import update
+
+        now = datetime.now(timezone.utc)
+        async with self.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(ExecutionRunRow)
+                    .where(
+                        ExecutionRunRow.task_id == task_id,
+                        ExecutionRunRow.state.in_([
+                            ExecutionState.RUNNING.value,
+                            ExecutionState.CANCELLATION_REQUESTED.value,
+                        ]),
+                    )
+                    .values(
+                        current_stage=stage,
+                        progress_percent=max(0.0, min(100.0, progress_percent)),
+                        heartbeat_at=now,
+                        updated_at=now,
+                    )
+                )
+
+    async def request_cancellation(self, task_id: UUID) -> bool:
+        from sqlalchemy import update
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    update(ExecutionRunRow)
+                    .where(
+                        ExecutionRunRow.task_id == task_id,
+                        ExecutionRunRow.state.in_([
+                            ExecutionState.QUEUED.value,
+                            ExecutionState.RUNNING.value,
+                        ]),
+                    )
+                    .values(
+                        state=ExecutionState.CANCELLATION_REQUESTED.value,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
+                return result.rowcount == 1
+
+    async def cancellation_requested(self, task_id: UUID) -> bool:
+        record = await self.get_execution(task_id)
+        return bool(record and record.state == ExecutionState.CANCELLATION_REQUESTED)
+
+    async def finish_execution(
+        self, task_id: UUID, state: ExecutionState, *, error: str | None = None
+    ) -> None:
+        if state not in {
+            ExecutionState.CANCELLED, ExecutionState.SUCCEEDED, ExecutionState.FAILED,
+        }:
+            raise ValueError("Execution can only finish in a terminal state")
+        from sqlalchemy import update
+
+        now = datetime.now(timezone.utc)
+        async with self.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(ExecutionRunRow)
+                    .where(ExecutionRunRow.task_id == task_id)
+                    .values(
+                        state=state.value,
+                        progress_percent=100.0 if state == ExecutionState.SUCCEEDED else ExecutionRunRow.progress_percent,
+                        heartbeat_at=now,
+                        finished_at=now,
+                        updated_at=now,
+                        last_error=error,
+                    )
+                )
+
+    async def get_execution(self, task_id: UUID) -> ExecutionRecord | None:
+        async with self.session_factory() as session:
+            row = await session.get(ExecutionRunRow, task_id)
+            return self._execution_record(row) if row else None
+
+    async def recover_stale_executions(
+        self, stale_after_seconds: int
+    ) -> list[ExecutionRecord]:
+        """Return pending jobs and atomically requeue abandoned worker leases."""
+        from sqlalchemy import or_, select
+
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
+        recovered: list[ExecutionRecord] = []
+        async with self.session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    select(ExecutionRunRow).where(
+                        or_(
+                            ExecutionRunRow.state == ExecutionState.QUEUED.value,
+                            (
+                                (ExecutionRunRow.state == ExecutionState.RUNNING.value)
+                                & (ExecutionRunRow.heartbeat_at < cutoff)
+                            ),
+                        )
+                    ).with_for_update(skip_locked=True)
+                )
+                for row in result.scalars():
+                    if row.state == ExecutionState.RUNNING.value:
+                        row.state = ExecutionState.QUEUED.value
+                        row.resume_requested = True
+                        row.worker_id = None
+                        row.queue_job_id = None
+                        row.updated_at = datetime.now(timezone.utc)
+                        row.last_error = "Recovered after stale worker heartbeat"
+                    recovered.append(self._execution_record(row))
+        return recovered
+
+    @staticmethod
+    def _execution_record(row: ExecutionRunRow) -> ExecutionRecord:
+        return ExecutionRecord(
+            task_id=row.task_id,
+            state=ExecutionState(row.state),
+            attempt=row.attempt,
+            resume_requested=row.resume_requested,
+            current_stage=row.current_stage,
+            progress_percent=row.progress_percent,
+            worker_id=row.worker_id,
+            queue_job_id=row.queue_job_id,
+            started_at=row.started_at,
+            heartbeat_at=row.heartbeat_at,
+            finished_at=row.finished_at,
+            updated_at=row.updated_at,
+            last_error=row.last_error,
+        )
 
     @staticmethod
     def _row_to_task(row: TaskRow) -> Task:
@@ -192,7 +449,6 @@ class Database:
         data: dict[str, Any],
     ) -> TaskEvent:
         """Append an immutable event to the event store (write-ahead log)."""
-        from uuid import uuid4
         event = TaskEvent(
             task_id=task_id,
             event_type=event_type,
@@ -270,21 +526,60 @@ class Database:
                 )
                 session.add(row)
 
-    # ── File Hashes (RAG dedup) ───────────────────────────────────────────────
+    # ── Repository index publication ─────────────────────────────────────────
 
-    async def get_file_hash(self, file_path: str) -> str | None:
-        """Return the stored SHA-256 hash for a file path, or None."""
+    async def get_ready_repository_index(
+        self, repository_id: str, revision: str, index_signature: str
+    ) -> dict[str, Any] | None:
+        """Return the exact READY generation for a versioned snapshot."""
+        from sqlalchemy import select
+
         async with self.session_factory() as session:
-            row = await session.get(FileHashRow, file_path)
-            return row.content_hash if row else None
+            result = await session.execute(
+                select(RepositoryIndexRow).where(
+                    RepositoryIndexRow.repository_id == repository_id,
+                    RepositoryIndexRow.revision == revision,
+                    RepositoryIndexRow.index_signature == index_signature,
+                    RepositoryIndexRow.status == "ready",
+                )
+            )
+            row = result.scalar_one_or_none()
+            if row is None:
+                return None
+            return {
+                "generation": row.generation,
+                "repository_id": row.repository_id,
+                "revision": row.revision,
+                "index_signature": row.index_signature,
+                "point_count": row.point_count,
+                "manifest": row.manifest,
+                "stats": row.stats or {},
+            }
 
-    async def save_file_hash(self, file_path: str, content_hash: str) -> None:
-        """Upsert the content hash for a file path."""
+    async def publish_repository_index(
+        self,
+        *,
+        generation: str,
+        repository_id: str,
+        revision: str,
+        index_signature: str,
+        point_count: int,
+        manifest: dict[str, Any],
+        stats: dict[str, Any],
+    ) -> None:
+        """Atomically publish a fully verified generation as READY."""
+        now = datetime.now(timezone.utc)
         async with self.session_factory() as session:
             async with session.begin():
-                row = await session.get(FileHashRow, file_path)
+                row = await session.get(RepositoryIndexRow, generation)
                 if row is None:
-                    row = FileHashRow(file_path=file_path)
+                    row = RepositoryIndexRow(generation=generation, created_at=now)
                     session.add(row)
-                row.content_hash = content_hash
-                row.last_indexed_at = datetime.now(timezone.utc)
+                row.repository_id = repository_id
+                row.revision = revision
+                row.index_signature = index_signature
+                row.status = "ready"
+                row.point_count = point_count
+                row.manifest = manifest
+                row.stats = stats
+                row.ready_at = now

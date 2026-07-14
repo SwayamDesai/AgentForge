@@ -12,7 +12,6 @@ each inference. The orchestrator calls start_trace() / end_trace() per task.
 
 from __future__ import annotations
 
-import time
 from contextvars import ContextVar
 from typing import Any, TYPE_CHECKING
 
@@ -68,9 +67,11 @@ class LangfuseTracer:
         if not self._client:
             return None
         try:
-            trace = self._client.trace(
-                id=task_id,
+            trace_id = self._client.create_trace_id(seed=task_id)
+            trace = self._client.start_observation(
+                trace_context={"trace_id": trace_id},
                 name=task_title,
+                as_type="agent",
                 input={"description": description},
             )
             _active_trace.set(trace)
@@ -87,6 +88,8 @@ class LangfuseTracer:
             return
         try:
             trace.update(output={"status": status, "result": output})
+            trace.end()
+            _active_trace.set(None)
             logger.debug("langfuse_trace_ended", task_id=task_id, status=status)
         except Exception as exc:
             logger.warning("langfuse_trace_end_error", error=str(exc))
@@ -118,13 +121,15 @@ class LangfuseTracer:
         try:
             input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
             output_tokens = usage.get("output_tokens", usage.get("completion_tokens", 0))
-            trace.generation(
+            generation = trace.start_observation(
                 name=agent_name,
+                as_type="generation",
                 model=model,
                 input=input_messages,
                 output=output,
-                usage={"input": input_tokens, "output": output_tokens},
+                usage_details={"input": input_tokens, "output": output_tokens},
                 metadata={"cost_usd": cost_usd, "latency_s": round(latency_s, 3)},
             )
+            generation.end()
         except Exception as exc:
             logger.warning("langfuse_generation_error", error=str(exc))

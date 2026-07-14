@@ -18,6 +18,7 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     BLOCKED = "blocked"
+    CANCELLED = "cancelled"
 
 
 class AgentType(str, Enum):
@@ -36,13 +37,6 @@ class Severity(str, Enum):
     NIT = "nit"
 
 
-class MessageType(str, Enum):
-    TASK = "task"
-    RESULT = "result"
-    FEEDBACK = "feedback"
-    ERROR = "error"
-
-
 class Task(BaseModel):
     task_id: UUID = Field(default_factory=uuid4)
     title: str
@@ -58,17 +52,6 @@ class Task(BaseModel):
     retry_count: int = 0
     max_retries: int = 3
     metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class AgentMessage(BaseModel):
-    message_id: UUID = Field(default_factory=uuid4)
-    task_id: UUID
-    source_agent: AgentType
-    target_agent: AgentType
-    message_type: MessageType
-    payload: dict[str, Any]
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    requires_human_review: bool = False
 
 
 class CodeOutput(BaseModel):
@@ -118,25 +101,64 @@ class ToolResult(BaseModel):
     success: bool
     output: Any
     error: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class RAGContext(BaseModel):
     chunks: list[str]
     sources: list[str]
     scores: list[float]
+    hits: list["RetrievalHit"] = Field(default_factory=list)
+    diagnostics: "RetrievalDiagnostics | None" = None
+
+
+class RetrievalHit(BaseModel):
+    repository_id: str
+    revision: str
+    generation: str
+    file_path: str
+    text: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    symbol: str | None = None
+    node_type: str | None = None
+    chunk_strategy: str
+    rank: int = Field(ge=1)
+    dense_rank: int | None = None
+    sparse_rank: int | None = None
+    dense_score: float | None = None
+    sparse_score: float | None = None
+    fused_score: float = 0.0
+    rerank_score: float = 0.0
+
+
+class RetrievalDiagnostics(BaseModel):
+    strategy: str
+    chunking_strategy: str = "line"
+    candidate_count: int = Field(ge=0)
+    returned_count: int = Field(ge=0)
+    cache_hit: bool = False
+    dense_latency_ms: float = Field(default=0.0, ge=0)
+    sparse_latency_ms: float = Field(default=0.0, ge=0)
+    rerank_latency_ms: float = Field(default=0.0, ge=0)
+    total_latency_ms: float = Field(default=0.0, ge=0)
+    errors: list[str] = Field(default_factory=list)
 
 
 class LLMResponse(BaseModel):
     """Unified response from any LLM backend."""
+
     content: str
     tool_calls: list[ToolCall] = Field(default_factory=list)
     model: str
     usage: dict[str, Any] = Field(default_factory=dict)
     cost_usd: float = 0.0
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskEvent(BaseModel):
     """Append-only event for event sourcing — every state change is recorded."""
+
     event_id: UUID = Field(default_factory=uuid4)
     task_id: UUID
     event_type: str

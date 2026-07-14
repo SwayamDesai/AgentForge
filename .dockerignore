@@ -1,0 +1,13 @@
+.env
+.env.*
+.git
+.venv
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+data
+data.pre-relocation-*
+workspace
+benchmarks/results
+*.log
