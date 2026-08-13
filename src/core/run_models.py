@@ -105,7 +105,9 @@ class PlanStepStatus(str, Enum):
 
 class WorkerType(str, Enum):
     EXPLORER = "explorer"
+    SPEC = "spec"
     IMPLEMENTER = "implementer"
+    STATIC_CHECKER = "static_checker"
     TESTER = "tester"
     REVIEWER = "reviewer"
     SECURITY = "security"
@@ -128,6 +130,7 @@ class ArtifactOperation(str, Enum):
 
 class EvidenceKind(str, Enum):
     TEST = "test"
+    SPEC = "spec"
     LINT = "lint"
     TYPECHECK = "typecheck"
     SECURITY = "security"

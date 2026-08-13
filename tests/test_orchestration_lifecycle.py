@@ -21,13 +21,54 @@ from src.orchestrator.planner import TaskPlanner, _default_plan
 from src.core.run_models import PlanStep, WorkerType
 
 
-def _orchestrator(root: Path, retries: int = 1) -> Orchestrator:
+def _orchestrator(root: Path, retries: int = 1, **overrides: Any) -> Orchestrator:
     settings = Settings(
         workspace_dir=root,
         memory_enabled=False,
         max_agent_retries=retries,
+        # These gates have dedicated suites; keeping them out here isolates the
+        # lifecycle invariants under test.
+        **{"spec_enabled": False, "localizer_enabled": False, **overrides},
     )
     return Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
+
+
+def _passing_static_checks(commands: list[str] | None = None) -> dict[str, Any]:
+    resolved = commands if commands is not None else ["python -m compileall -q app.py"]
+    return {
+        "commands": resolved,
+        "results": [],
+        "success": True,
+        "exit_code": 0,
+        "stdout": "",
+        "stderr": "",
+        "timed_out": False,
+        "error": None,
+        "backend": "docker",
+        "duration_ms": 5,
+        "failed_command": None,
+    }
+
+
+def _stub_static_checks(
+    monkeypatch: pytest.MonkeyPatch, observations: list[dict[str, Any]] | None = None
+) -> list[list[str]]:
+    """Replace container-backed static checks with in-process observations."""
+    seen: list[list[str]] = []
+    queue = list(observations or [])
+
+    async def run_static_checks(
+        tools: Any, commands: list[str], timeout: int
+    ) -> dict[str, Any]:
+        seen.append(commands)
+        if queue:
+            return {**queue.pop(0), "commands": commands}
+        return _passing_static_checks(commands)
+
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks", run_static_checks
+    )
+    return seen
 
 
 def _passing_observation(command: str = "pytest -q") -> dict[str, Any]:
@@ -99,20 +140,38 @@ async def test_lifecycle_orders_review_before_deterministic_test(
         events.append("test")
         return _passing_observation(command)
 
+    async def static_checks(
+        tools: Any, commands: list[str], timeout: int
+    ) -> dict[str, Any]:
+        events.append("checks")
+        return _passing_static_checks(commands)
+
     orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
     orchestrator.review_agent.run = AsyncMock(side_effect=review)
     orchestrator.security_agent.run = AsyncMock(side_effect=security)
     monkeypatch.setattr("src.orchestrator.graph._run_tests", tests)
+    monkeypatch.setattr("src.orchestrator.graph._run_static_checks", static_checks)
 
     result = await orchestrator.run(Task(title="Implement", description="Add answer"))
 
     assert result["status"] == "completed"
     assert events[0] == "coding" and events[-1] == "test"
+    # Deterministic checks must run before any model review call.
+    assert events.index("checks") < events.index("review")
+    assert events.index("checks") < events.index("security")
     assert events.index("review") < events.index("test")
     assert events.index("security") < events.index("test")
     output = result["final_output"]
     assert output["terminal_decision"]["status"] == "completed"
-    assert all(step["status"] == "succeeded" for step in output["plan"])
+    # Every step that ran succeeded; the specification gate is disabled in this
+    # suite and is therefore recorded as skipped rather than silently passed.
+    by_worker = {step["worker"]: step["status"] for step in output["plan"]}
+    assert by_worker["spec"] == "skipped"
+    assert all(
+        status == "succeeded"
+        for worker, status in by_worker.items()
+        if worker != "spec"
+    )
     assert output["artifact_digest"]
     action_ids = {item["action_id"] for item in output["actions"]}
     assert all(item["produced_by_action_id"] in action_ids for item in output["artifacts"])
@@ -234,10 +293,11 @@ async def test_review_context_fails_instead_of_silently_truncating(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_artifact_change_during_review_invalidates_approval(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     orchestrator = _orchestrator(tmp_path, retries=0)
     _install_typed_planner(orchestrator)
+    _stub_static_checks(monkeypatch)
     task = Task(title="Digest", description="Add answer")
     orchestrator.coding_agent.run = AsyncMock(side_effect=_write_code)
 
@@ -267,12 +327,19 @@ async def test_malformed_model_plan_falls_back_to_typed_fixed_topology() -> None
     plan = [PlanStep.model_validate(item) for item in raw_plan]
 
     assert [item.worker for item in plan] == [
+        WorkerType.SPEC,
         WorkerType.IMPLEMENTER,
+        WorkerType.STATIC_CHECKER,
         WorkerType.REVIEWER,
         WorkerType.SECURITY,
         WorkerType.VERIFIER,
     ]
-    assert set(plan[-1].depends_on) == {plan[1].step_id, plan[2].step_id}
+    assert plan[0].depends_on == []
+    assert plan[1].depends_on == [plan[0].step_id]
+    assert plan[2].depends_on == [plan[1].step_id]
+    assert plan[3].depends_on == [plan[2].step_id]
+    assert plan[4].depends_on == [plan[2].step_id]
+    assert set(plan[-1].depends_on) == {plan[3].step_id, plan[4].step_id}
 
 
 @pytest.mark.asyncio
@@ -281,6 +348,7 @@ async def test_test_failure_is_supplied_to_bounded_repair(
 ) -> None:
     orchestrator = _orchestrator(tmp_path, retries=1)
     _install_typed_planner(orchestrator)
+    _stub_static_checks(monkeypatch)
     coding_descriptions: list[str] = []
     coding_attempt = 0
 
@@ -363,6 +431,7 @@ async def test_verification_mutation_blocks_completion(
 ) -> None:
     orchestrator = _orchestrator(tmp_path, retries=0)
     _install_typed_planner(orchestrator)
+    _stub_static_checks(monkeypatch)
     orchestrator.coding_agent.run = AsyncMock(side_effect=_write_code)
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}

@@ -30,6 +30,7 @@ class BaseAgent:
         tool_registry: Any,  # Tool provider protocol (registry or task-scoped MCP)
         rag_retriever: RAGRetriever,
         model_preference: str = "local",
+        max_tool_iterations: int | None = None,
     ) -> None:
         self.agent_type = agent_type
         self.llm = llm_provider
@@ -38,7 +39,9 @@ class BaseAgent:
         self.model_preference = model_preference
         self.logger = structlog.get_logger().bind(agent=agent_type.value)
         self.total_cost: float = 0.0
-        self.max_tool_iterations: int = 20
+        # Configurable rather than fixed: the implementer benefits from a deeper
+        # loop than a step that only needs to read and answer.
+        self.max_tool_iterations: int = max_tool_iterations or 20
 
     # ------------------------------------------------------------------
     # Subclass hooks
@@ -62,7 +65,12 @@ class BaseAgent:
     # Core agent loop
     # ------------------------------------------------------------------
 
-    async def run(self, task: Task, tools: Any = None) -> dict[str, Any]:
+    async def run(
+        self,
+        task: Task,
+        tools: Any = None,
+        conversation: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Execute the agent loop.
 
         1. Retrieve RAG context for the task.
@@ -75,25 +83,33 @@ class BaseAgent:
 
         *tools* optionally overrides ``self.tools`` for this call, enabling
         per-task workspace isolation without reconstructing agents.
+
+        *conversation* continues a previous run of this agent instead of starting
+        over.  A repair that restarts from an empty context makes the model
+        rediscover the repository every attempt; continuing lets it build on what
+        it already established and react to the new failure only.  The returned
+        ``conversation`` is bounded so it stays checkpointable.
         """
         effective_tools = tools if tools is not None else self.tools
         self.logger.info("agent_started", task_id=str(task.task_id))
 
         try:
-            # 1. RAG context
-            agentforge = task.metadata.get("_agentforge", {})
-            if agentforge.get("workspace_mode") == "repository":
-                selection = agentforge.get("repository", {})
-                rag_context = await self.rag.retrieve(
-                    task.description,
-                    repository_id=selection.get("repository_id"),
-                    revision=selection.get("base_revision"),
-                )
+            if conversation:
+                # Continuing: the history already holds the brief and the context
+                # retrieval would re-add, so neither is rebuilt.
+                messages = _continued_messages(conversation, task)
             else:
-                rag_context = await self.rag.retrieve(task.description)
-
-            # 2. Initial messages
-            messages = self._build_messages(task, rag_context)
+                agentforge = task.metadata.get("_agentforge", {})
+                if agentforge.get("workspace_mode") == "repository":
+                    selection = agentforge.get("repository", {})
+                    rag_context = await self.rag.retrieve(
+                        task.description,
+                        repository_id=selection.get("repository_id"),
+                        revision=selection.get("base_revision"),
+                    )
+                else:
+                    rag_context = await self.rag.retrieve(task.description)
+                messages = self._build_messages(task, rag_context)
 
             # 3. Tool schemas scoped to this agent
             tool_schemas = effective_tools.get_schemas(self.available_tools)
@@ -137,7 +153,11 @@ class BaseAgent:
                         cost=self.total_cost,
                         iterations=iterations,
                     )
-                    return self._parse_output(response.content)
+                    final = self._append_final_answer(messages, response)
+                    return {
+                        **self._parse_output(response.content),
+                        "conversation": _bounded_conversation(final),
+                    }
 
                 # Execute every tool call the LLM requested
                 tool_results: list[ToolResult] = []
@@ -182,6 +202,7 @@ class BaseAgent:
                                 "error": "Agent repeated the same policy-denied action",
                                 "agent": self.agent_type.value,
                                 "iterations": iterations,
+                                "conversation": _bounded_conversation(messages),
                             }
 
                 # Append assistant + tool results to the conversation
@@ -191,7 +212,11 @@ class BaseAgent:
 
             # Exhausted iterations without a final answer
             self.logger.warning("max_iterations_reached", task_id=str(task.task_id))
-            return {"error": "Max tool iterations reached", "iterations": iterations}
+            return {
+                "error": "Max tool iterations reached",
+                "iterations": iterations,
+                "conversation": _bounded_conversation(messages),
+            }
 
         except Exception as exc:
             self.logger.error(
@@ -201,6 +226,12 @@ class BaseAgent:
                 exc_info=True,
             )
             return {"error": str(exc)}
+
+    @staticmethod
+    def _append_final_answer(
+        messages: list[dict[str, Any]], response: LLMResponse
+    ) -> list[dict[str, Any]]:
+        return [*messages, {"role": "assistant", "content": response.content}]
 
     def _model_role(self, task: Task) -> ModelRole:
         if self.agent_type == AgentType.CODING:
@@ -344,3 +375,64 @@ class BaseAgent:
         messages.append({"role": "user", "content": result_content})
 
         return messages
+
+
+# A continued conversation is checkpointed, so it must stay bounded in both
+# message count and total size.
+MAX_CONVERSATION_MESSAGES = 16
+MAX_CONVERSATION_CHARS = 60_000
+
+
+def _is_tool_result_turn(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "tool_result"
+        for block in content
+    )
+
+
+def _drop_orphan_tool_results(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop leading tool results that lost the assistant turn they answer.
+
+    A tool_result block without its preceding tool_use is rejected outright by
+    Claude and by every OpenAI-compatible endpoint, so a carried history must
+    only ever start at an exchange boundary.
+    """
+    index = 0
+    while index < len(messages) and _is_tool_result_turn(messages[index]):
+        index += 1
+    return messages[index:]
+
+
+def _bounded_conversation(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the system turn and the original brief, plus recent whole exchanges.
+
+    The brief is pinned because it is the only statement of what is being built:
+    evicting it would leave a repair turn asking the model to fix something it can
+    no longer see the goal of.
+    """
+    if not messages:
+        return []
+    head = messages[:1] if messages[0].get("role") == "system" else []
+    brief = messages[len(head) : len(head) + 1]
+    rest = messages[len(head) + len(brief) :]
+    kept = _drop_orphan_tool_results(rest[-MAX_CONVERSATION_MESSAGES:])
+    while kept and (
+        len(json.dumps(head + brief + kept, default=str)) > MAX_CONVERSATION_CHARS
+    ):
+        kept = _drop_orphan_tool_results(kept[1:])
+    return head + brief + kept
+
+
+def _continued_messages(
+    conversation: list[dict[str, Any]], task: Task
+) -> list[dict[str, Any]]:
+    """Resume a bounded conversation with the new instruction as the next turn."""
+    return [
+        *_bounded_conversation(conversation),
+        {"role": "user", "content": task.description},
+    ]

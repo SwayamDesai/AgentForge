@@ -13,10 +13,11 @@ from src.execution.control import ExecutionRecord
 
 STAGE_PROGRESS = {
     "planning": 12.5,
-    "coding": 35.0,
+    "coding": 32.5,
+    "checks": 45.0,
     "review": 57.5,
     "test": 77.5,
-    "repair": 45.0,
+    "repair": 40.0,
     "finalize": 100.0,
     "blocked": 100.0,
 }

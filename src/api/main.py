@@ -230,6 +230,7 @@ async def lifespan(app: FastAPI):
     if memory_service:
         await memory_service.close()
     await semantic_cache.close()
+    await llm.aclose()
     await db.close()
     if redis_client:
         await redis_client.aclose()

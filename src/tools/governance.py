@@ -26,6 +26,7 @@ logger = structlog.get_logger(__name__)
 
 class ToolActor(str, Enum):
     IMPLEMENTER = "implementer"
+    SPEC = "spec"
     VERIFIER = "verifier"
     SUPERVISOR_READ = "supervisor_read"
     PLANNER = "planner"
@@ -272,6 +273,11 @@ CONTRACTS: dict[str, ToolContract] = {
 
 _ALLOWED_BY_ACTOR: dict[ToolActor, frozenset[str]] = {
     ToolActor.IMPLEMENTER: frozenset(CONTRACTS),
+    # The spec author reads widely, writes only its test, and runs a command
+    # solely to observe that the test fails.  No destructive or remote tools.
+    ToolActor.SPEC: frozenset(
+        {"read_file", "list_directory", "search_files", "write_file", "run_command"}
+    ),
     ToolActor.VERIFIER: frozenset({"run_command"}),
     ToolActor.SUPERVISOR_READ: frozenset(
         {"read_file", "list_directory", "search_files"}
@@ -301,15 +307,26 @@ class ToolProfile(BaseModel):
         max_commands: int = 8,
         max_output_bytes: int = 200_000,
         max_single_output_bytes: int = 40_000,
+        spec_max_writes: int = 2,
+        spec_max_commands: int = 2,
     ) -> "ToolProfile":
+        # The spec author gets a deliberately tiny mutation budget: one test file
+        # and the run that proves it fails.  Anything more is out of its remit.
+        writes = {
+            ToolActor.IMPLEMENTER: max_writes,
+            ToolActor.SPEC: spec_max_writes,
+        }.get(actor, 0)
+        commands = {
+            ToolActor.IMPLEMENTER: max_commands,
+            ToolActor.VERIFIER: max_commands,
+            ToolActor.SPEC: spec_max_commands,
+        }.get(actor, 0)
         return cls(
             actor=actor,
             allowed_tools=_ALLOWED_BY_ACTOR[actor],
             max_calls=max_calls,
-            max_writes=max_writes if actor == ToolActor.IMPLEMENTER else 0,
-            max_commands=max_commands
-            if actor in {ToolActor.IMPLEMENTER, ToolActor.VERIFIER}
-            else 0,
+            max_writes=writes,
+            max_commands=commands,
             max_output_bytes=max_output_bytes,
             max_single_output_bytes=max_single_output_bytes,
         )
@@ -780,7 +797,7 @@ def _policy_error(
     if tool_name == "run_command":
         if _contains_secret(arguments.get("command")):
             return ToolErrorCode.SECRET_DETECTED, "Secret-like command text is not allowed"
-        error = _command_error(str(arguments.get("command", "")))
+        error = command_policy_error(str(arguments.get("command", "")))
         if error:
             return ToolErrorCode.POLICY_DENIED, error
     return None
@@ -816,7 +833,13 @@ def _path_error(path: str, workspace_root: Path | None = None) -> str | None:
     return None
 
 
-def _command_error(command: str) -> str | None:
+def command_policy_error(command: str) -> str | None:
+    """Return why *command* is not allowed for autonomous agents, else None.
+
+    Public so any component that proposes a command from an untrusted source
+    (recalled memory, repository metadata) can apply the same policy before the
+    command reaches an agent prompt or the execution backend.
+    """
     if any(character in command for character in ("\n", "\r", ";", "&", "|", ">", "<", "`")):
         return "Shell composition and redirection are not allowed"
     try:
@@ -841,7 +864,7 @@ def _command_error(command: str) -> str | None:
             return None
         return "Git commands are limited to read-only diff and status"
     if executable == "uv" and len(tokens) >= 3 and tokens[1] == "run":
-        return _command_error(shlex.join(tokens[2:]))
+        return command_policy_error(shlex.join(tokens[2:]))
     return f"Executable '{executable}' is not allowlisted for autonomous agents"
 
 

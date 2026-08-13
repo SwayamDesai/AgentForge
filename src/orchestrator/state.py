@@ -35,8 +35,24 @@ class OrchestratorState(TypedDict, total=False):
     verification_evidence: list[dict[str, Any]]
     action_records: list[dict[str, Any]]
     acceptance_criteria: list[dict[str, Any]]
+    # Acceptance test authored before the change, plus the localizer shortlist
+    # that seeds the implementer's context.
+    spec: dict[str, Any]
+    localization: dict[str, Any]
+    # Bounded implementer conversation carried across repair attempts, plus the
+    # feedback that opened the current attempt.
+    coding_conversation: list[dict[str, Any]]
+    coding_feedback: str
+    # Structural blast-radius classification plus the human-gate outcome.
+    risk_tier: str
+    review_skipped: bool
+    risk_reasons: list[str]
+    human_gate: dict[str, Any]
     artifact_digest: Optional[str]
     retry_counts: dict[str, int]
+    # One entry per failed gate: {"gate", "attempt", "digest", "signature"}.
+    # Used to stop a repair loop that keeps producing the identical failure.
+    progress_history: list[dict[str, Any]]
     status: str
     error: Optional[str]
     final_output: Optional[dict[str, Any]]

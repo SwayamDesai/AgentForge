@@ -145,30 +145,58 @@ def _build_plan(task: Task, objectives: dict[str, str]) -> list[PlanStep]:
     def identity(name: str):
         return uuid5(NAMESPACE_URL, f"{task.task_id}:plan:1:{name}")
 
+    spec_id = identity("spec")
     coding_id = identity("coding")
+    static_check_id = identity("static_check")
     review_id = identity("review")
     security_id = identity("security")
     return [
+        # Authored first so the requested behavior has a deterministic definition
+        # before any production code is written.
+        PlanStep(
+            step_id=spec_id,
+            plan_revision=1,
+            worker=WorkerType.SPEC,
+            objective=(
+                "Express the requested behavior as one acceptance test and observe "
+                "it failing before any implementation"
+            ),
+            required_capabilities=["read_file", "write_file", "run_command"],
+        ),
         PlanStep(
             step_id=coding_id,
             plan_revision=1,
             worker=WorkerType.IMPLEMENTER,
             objective=objectives["coding"],
+            depends_on=[spec_id],
             required_capabilities=["read_file", "write_file", "run_command"],
+        ),
+        # Deterministic and model-independent, so it is always planned rather
+        # than proposed by the model, and it runs before any model review.
+        PlanStep(
+            step_id=static_check_id,
+            plan_revision=1,
+            worker=WorkerType.STATIC_CHECKER,
+            objective=(
+                "Run deterministic syntax and lint checks on the changed files "
+                "inside the restricted executor"
+            ),
+            depends_on=[coding_id],
+            required_capabilities=["run_command"],
         ),
         PlanStep(
             step_id=review_id,
             plan_revision=1,
             worker=WorkerType.REVIEWER,
             objective=objectives["review"],
-            depends_on=[coding_id],
+            depends_on=[static_check_id],
         ),
         PlanStep(
             step_id=security_id,
             plan_revision=1,
             worker=WorkerType.SECURITY,
             objective=objectives["security"],
-            depends_on=[coding_id],
+            depends_on=[static_check_id],
         ),
         PlanStep(
             step_id=identity("testing"),

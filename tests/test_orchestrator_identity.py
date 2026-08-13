@@ -49,6 +49,8 @@ def _orchestrator(tmp_path: Path, memory: Any = None) -> Orchestrator:
         workspace_dir=tmp_path,
         memory_enabled=memory is not None,
         max_agent_retries=1,
+        spec_enabled=False,
+        localizer_enabled=False,
     )
     llm = MagicMock()
     rag = MagicMock()
@@ -129,38 +131,56 @@ async def test_repair_attempt_preserves_task_and_workspace_identity(
         return {"raw_output": "", "files_created": [{"path": "solution.py"}]}
 
     orchestrator.coding_agent.run = AsyncMock(side_effect=write_attempt)
-    orchestrator.review_agent.run = AsyncMock(side_effect=[
-        {
-            "approved": False,
-            "comments": [{"severity": "blocker", "comment": "Incorrect result"}],
-            "summary": "Repair required",
-        },
-        {"approved": True, "comments": [], "summary": "Approved"},
-    ])
+    orchestrator.review_agent.run = AsyncMock(
+        return_value={"approved": True, "comments": [], "summary": "Approved"}
+    )
     orchestrator.security_agent.run = AsyncMock(
         return_value={"passed": True, "findings": [], "summary": "No findings"}
     )
+
+    async def static_checks(
+        tools: Any, commands: list[str], timeout: int
+    ) -> dict[str, Any]:
+        return {
+            "commands": commands,
+            "results": [],
+            "success": True,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": False,
+            "error": None,
+            "backend": "docker",
+            "duration_ms": 4,
+            "failed_command": None,
+        }
+
+    monkeypatch.setattr("src.orchestrator.graph._run_static_checks", static_checks)
+
+    def _observation(*, success: bool) -> dict[str, Any]:
+        return {
+            "command": "pytest -q",
+            "success": success,
+            "exit_code": 0 if success else 1,
+            "timed_out": False,
+            "stdout": "1 passed" if success else "FAILED test_value",
+            "stderr": "" if success else "assert 1 == 2",
+            "error": None if success else "Command exited with code 1",
+            "passed": 1 if success else 0,
+            "failed": 0 if success else 1,
+            "errors": 0,
+            "backend": "docker",
+            "container_id": "test-container",
+            "image": "agentforge-executor:py312",
+            "image_id": "sha256:test-image",
+            "duration_ms": 10,
+        }
+
+    # Verification is the hard gate, so it is what drives the repair attempt.
+    observations = [_observation(success=False), _observation(success=True)]
     monkeypatch.setattr(
         "src.orchestrator.graph._run_tests",
-        AsyncMock(
-            return_value={
-                "command": "pytest -q",
-                "success": True,
-                "exit_code": 0,
-                "timed_out": False,
-                "stdout": "1 passed",
-                "stderr": "",
-                "error": None,
-                "passed": 1,
-                "failed": 0,
-                "errors": 0,
-                "backend": "docker",
-                "container_id": "test-container",
-                "image": "agentforge-executor:py312",
-                "image_id": "sha256:test-image",
-                "duration_ms": 10,
-            }
-        ),
+        AsyncMock(side_effect=lambda tools, command: observations.pop(0)),
     )
 
     result = await orchestrator.run(task)

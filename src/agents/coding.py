@@ -25,6 +25,7 @@ class CodingAgent(BaseAgent):
         tool_registry: ToolRegistry,
         rag_retriever: RAGRetriever,
         model_preference: str = "local",
+        max_tool_iterations: int | None = None,
     ) -> None:
         super().__init__(
             AgentType.CODING,
@@ -32,6 +33,7 @@ class CodingAgent(BaseAgent):
             tool_registry,
             rag_retriever,
             model_preference,
+            max_tool_iterations=max_tool_iterations,
         )
 
     # ------------------------------------------------------------------

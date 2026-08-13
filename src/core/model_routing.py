@@ -27,6 +27,12 @@ class ModelRole(str, Enum):
 
 class ProviderName(str, Enum):
     GROQ = "groq"
+    # A second Groq organization is a genuinely separate rate-limit pool, so it
+    # is modelled as its own provider: distinct credentials, distinct circuit
+    # breaker, and an ordered position in the route rather than key rotation
+    # hidden inside one provider.
+    GROQ_SECONDARY = "groq_secondary"
+    NVIDIA = "nvidia"
     OLLAMA = "ollama"
     CLAUDE = "claude"
 
@@ -55,14 +61,20 @@ class ModelRouter:
         provider = self.settings.llm_provider
         cloud_role = role not in {ModelRole.SUMMARIZATION, ModelRole.CLASSIFICATION}
         candidates: list[RouteCandidate] = []
-        if provider == "groq" or (provider == "hybrid" and cloud_role):
-            if self.settings.is_groq_enabled:
-                candidates.append(
-                    RouteCandidate(
-                        provider=ProviderName.GROQ,
-                        model=self._groq_model(role),
-                    )
-                )
+        if provider == "nvidia" and cloud_role:
+            candidates.extend(self._nvidia_candidates(role))
+            candidates.extend(self._groq_candidates(role))
+            candidates.append(self._ollama(role))
+        elif provider == "groq" or provider == "nvidia" or (
+            provider == "hybrid" and cloud_role
+        ):
+            # Repair is an escalation: the cheap pool already failed here, so the
+            # strongest model goes first even though its credits are scarce.
+            if role == ModelRole.REPAIR:
+                candidates.extend(self._nvidia_candidates(role))
+            candidates.extend(self._groq_candidates(role))
+            if role != ModelRole.REPAIR:
+                candidates.extend(self._nvidia_candidates(role))
             if self.settings.groq_fallback_to_ollama:
                 candidates.append(self._ollama(role))
         elif provider == "claude":
@@ -76,13 +88,8 @@ class ModelRouter:
             candidates.append(self._ollama(role))
         else:
             candidates.append(self._ollama(role))
-            if provider == "hybrid" and self.settings.is_groq_enabled:
-                candidates.append(
-                    RouteCandidate(
-                        provider=ProviderName.GROQ,
-                        model=self._groq_model(role),
-                    )
-                )
+            if provider == "hybrid":
+                candidates.extend(self._groq_candidates(role))
         if not candidates:
             raise RuntimeError(
                 f"No configured model route for provider={provider}; configure credentials or enable fallback"
@@ -100,6 +107,39 @@ class ModelRouter:
                 ModelRole.CLASSIFICATION,
             },
         )
+
+    def _groq_candidates(self, role: ModelRole) -> list[RouteCandidate]:
+        """Return the configured Groq pools in the order they should be tried.
+
+        The secondary pool is only offered when it is a real second pool: a
+        distinct credential for a distinct organization.  Two keys from one
+        organization share one bucket, so listing them twice would only add a
+        pointless retry.
+        """
+        candidates: list[RouteCandidate] = []
+        model = self._groq_model(role)
+        if self.settings.is_groq_enabled:
+            candidates.append(
+                RouteCandidate(provider=ProviderName.GROQ, model=model)
+            )
+        if self.settings.is_groq_secondary_enabled:
+            candidates.append(
+                RouteCandidate(provider=ProviderName.GROQ_SECONDARY, model=model)
+            )
+        return candidates
+
+    def _nvidia_candidates(self, role: ModelRole) -> list[RouteCandidate]:
+        """Offer the NIM pool only for roles worth spending finite credits on.
+
+        The free tier is a fixed credit pool, so cheap read-only roles stay on
+        the daily-refreshing pools and local inference.
+        """
+        if not self.settings.is_nvidia_enabled:
+            return []
+        if role in {ModelRole.SUMMARIZATION, ModelRole.CLASSIFICATION}:
+            return []
+        model = self.settings.nvidia_coding_model or self.settings.nvidia_model
+        return [RouteCandidate(provider=ProviderName.NVIDIA, model=model)]
 
     def _groq_model(self, role: ModelRole) -> str:
         configured = {

@@ -26,6 +26,7 @@ class ReviewAgent(BaseAgent):
         tool_registry: ToolRegistry,
         rag_retriever: RAGRetriever,
         model_preference: str = "cloud",
+        max_tool_iterations: int | None = None,
     ) -> None:
         super().__init__(
             AgentType.REVIEW,
@@ -33,6 +34,7 @@ class ReviewAgent(BaseAgent):
             tool_registry,
             rag_retriever,
             model_preference,
+            max_tool_iterations=max_tool_iterations,
         )
 
     # ------------------------------------------------------------------

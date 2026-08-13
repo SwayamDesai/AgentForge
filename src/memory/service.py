@@ -34,6 +34,10 @@ from src.memory.store import DurableMemoryStore
 
 logger = structlog.get_logger(__name__)
 
+# Actions permitted to be the provenance of a written artifact.  The spec step
+# authors the acceptance test, so it is an authoring action alongside coding.
+_AUTHORING_AGENTS = frozenset({"coding", "spec"})
+
 
 class WorkingStore(Protocol):
     async def save(self, state: WorkingState) -> None: ...
@@ -112,6 +116,28 @@ class MemoryService:
             rendered=rendered,
             characters=len(rendered),
         )
+
+    async def verified_test_command(self, scope: MemoryScope) -> str | None:
+        """Return the most recent verified test command for this exact snapshot.
+
+        The value is only ever written by :meth:`commit_verified_run` after a
+        fully verified run, but the caller is still expected to re-apply command
+        policy before using it: recalled memory is advisory context.
+        """
+        records = await self.durable.list_records(
+            scope,
+            MemoryLayer.SEMANTIC,
+            metadata_key="fact_type",
+            metadata_value="verified_test_command",
+            now=datetime.now(timezone.utc),
+        )
+        for record in sorted(
+            records, key=lambda item: item.created_at, reverse=True
+        ):
+            command = str(record.metadata.get("test_command") or "").strip()
+            if command:
+                return command
+        return None
 
     async def checkpoint(
         self,
@@ -195,6 +221,9 @@ class MemoryService:
                 "fact_type": "verified_test_command",
                 "task_id": str(task.task_id),
                 "procedure_key": procedure_key,
+                # Kept as structured metadata so later runs read the command
+                # instead of parsing it back out of the rendered sentence.
+                "test_command": test_command,
             },
         )
         await self.durable.upsert([record, semantic])
@@ -423,14 +452,24 @@ def _verified_evidence_ids(
     for artifact in artifacts:
         producer = action_map[artifact.produced_by_action_id]
         if (
-            producer.request.get("agent") != "coding"
+            producer.request.get("agent") not in _AUTHORING_AGENTS
             or producer.observation is None
             or not producer.observation.success
             or artifact.path
             not in producer.observation.data.get("touched_paths", [])
         ):
             return []
+    required_evidence_ids = {
+        evidence_id
+        for criterion in criteria
+        if criterion.required
+        for evidence_id in criterion.evidence_ids
+    }
     for item in evidence:
+        if item.evidence_id in required_evidence_ids:
+            producing = action_map[item.action_id]
+            if producing.observation is None or not producing.observation.success:
+                return []
         if item.kind != EvidenceKind.TEST:
             continue
         test_action = action_map[item.action_id]
@@ -461,15 +500,32 @@ def _verified_evidence_ids(
             or not set(criterion.evidence_ids).issubset(evidence_ids)
         ):
             return []
-    required_evidence = {
+    # Every recorded evidence item must be accounted for by some criterion, and
+    # every *required* criterion must be verified (checked above).  These are two
+    # separate invariants: advisory criteria still carry real evidence, so
+    # demanding that only required criteria cover the evidence set would reject
+    # an otherwise fully verified run.
+    covered_evidence = {
         evidence_id
         for criterion in criteria
-        if criterion.required
         for evidence_id in criterion.evidence_ids
     }
-    if required_evidence != evidence_ids:
+    if covered_evidence != evidence_ids:
         return []
-    if not any(item.kind == EvidenceKind.TEST for item in evidence):
+    # A payload whose criteria are all advisory must not be able to mint memory:
+    # the deterministic test evidence has to be covered by a required criterion
+    # that was actually verified.
+    test_evidence_ids = {
+        item.evidence_id for item in evidence if item.kind == EvidenceKind.TEST
+    }
+    if not test_evidence_ids:
+        return []
+    if not any(
+        criterion.required
+        and criterion.status == CriterionStatus.VERIFIED
+        and test_evidence_ids & set(criterion.evidence_ids)
+        for criterion in criteria
+    ):
         return []
     return sorted(evidence_ids, key=str)
 

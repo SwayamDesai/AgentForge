@@ -17,16 +17,28 @@ class Settings(BaseSettings):
     )
 
     # ── LLM Provider ──────────────────────────────────────────────────────────
-    llm_provider: Literal["ollama", "groq", "claude", "hybrid"] = "ollama"
+    llm_provider: Literal["ollama", "groq", "claude", "hybrid", "nvidia"] = "ollama"
 
     # ── Groq ────────────────────────────────────────────────────────────────
     groq_api_key: str = ""
+    # Optional second Groq organization. Rate limits are enforced per
+    # organization, so this is only useful when it belongs to a different one.
+    groq_secondary_api_key: str = ""
     groq_model: str = "qwen/qwen3.6-27b"
     groq_planning_model: str = ""
     groq_coding_model: str = ""
     groq_review_model: str = ""
     groq_summary_model: str = ""
     groq_fallback_to_ollama: bool = True
+
+    # ── NVIDIA NIM (OpenAI-compatible, separate rate-limit pool) ─────────────
+    # Free tier is a finite credit pool rather than a daily allowance, so this
+    # provider is routed as an escalation and fallback, never inside hot loops.
+    nvidia_api_key: str = ""
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_model: str = "zai-org/glm-5.2"
+    nvidia_coding_model: str = ""
+    nvidia_timeout_seconds: int = Field(default=180, ge=10, le=600)
 
     # ── Anthropic / Claude ────────────────────────────────────────────────────
     anthropic_api_key: str = ""
@@ -160,9 +172,90 @@ class Settings(BaseSettings):
     approval_poll_seconds: float = Field(default=0.5, ge=0.1, le=5.0)
 
     # ── Agent limits ──────────────────────────────────────────────────────────
-    max_tool_iterations: int = 10
+    # Bound on one agent's reason/act/observe loop.  The default matches the
+    # value the implementer loop has always actually used.
+    max_tool_iterations: int = Field(default=20, ge=1, le=100)
+    # Optional deeper budget for the implementer, whose loop is the one that
+    # benefits from iterating instead of restarting.
+    coding_max_tool_iterations: int = Field(default=0, ge=0, le=200)
     max_agent_retries: int = 3
     task_timeout_seconds: int = 300
+
+    # ── Run budgets (enforced at every graph node boundary) ──────────────────
+    run_deadline_seconds: int = Field(default=1_800, ge=30, le=14_400)
+    run_max_model_calls: int = Field(default=80, ge=1, le=1_000)
+    run_max_tool_calls: int = Field(default=240, ge=1, le=5_000)
+
+    # ── Risk tiering and the human gate ──────────────────────────────────────
+    # A one-line change should not pay for every model gate, and a change to
+    # security-relevant paths should not complete without a person seeing it.
+    risk_tiering_enabled: bool = True
+    # Skipping review *removes* a signal, so it is opt-in; the human gate *adds*
+    # one, so it is on by default.
+    risk_skip_review_enabled: bool = False
+    risk_trivial_max_files: int = Field(default=2, ge=1, le=20)
+    risk_review_max_files: int = Field(default=12, ge=1, le=100)
+    # Matched against path *tokens*, not raw substrings, so "docs/AUTHORS.md" is
+    # not mistaken for authentication code and "src/login" is not missed.
+    risk_sensitive_path_markers: list[str] = Field(
+        default_factory=lambda: [
+            "auth",
+            "authn",
+            "authz",
+            "login",
+            "session",
+            "sessions",
+            "security",
+            "crypto",
+            "secret",
+            "secrets",
+            "credential",
+            "credentials",
+            "creds",
+            "token",
+            "tokens",
+            "jwt",
+            "rbac",
+            "password",
+            "passwords",
+            "permission",
+            "permissions",
+            "migration",
+            "migrations",
+            "workflows",
+        ]
+    )
+    # Whole filenames whose change is consequential regardless of path tokens.
+    risk_sensitive_filenames: list[str] = Field(
+        default_factory=lambda: [
+            "dockerfile",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            "pyproject.toml",
+            "requirements.txt",
+            "uv.lock",
+            "jenkinsfile",
+            ".gitlab-ci.yml",
+            "makefile",
+        ]
+    )
+    human_gate_enabled: bool = True
+
+    # ── Specification gate (task-specific acceptance test) ───────────────────
+    # Turns "did no gate object?" into "is the requested behavior verified?".
+    spec_enabled: bool = True
+    spec_test_timeout_seconds: int = Field(default=120, ge=5, le=300)
+    # Deterministic candidate ranking for the implementer's starting context.
+    localizer_enabled: bool = True
+    localizer_max_files: int = Field(default=8, ge=1, le=40)
+
+    # ── Deterministic static checks (run before model review) ────────────────
+    static_check_enabled: bool = True
+    static_check_lint_enabled: bool = True
+    # Upper bound matches the run_command tool contract, so a configured value
+    # can never be rejected as invalid arguments at execution time.
+    static_check_timeout_seconds: int = Field(default=120, ge=5, le=300)
+    static_check_max_paths: int = Field(default=20, ge=1, le=200)
 
     @property
     def is_claude_enabled(self) -> bool:
@@ -180,4 +273,30 @@ class Settings(BaseSettings):
             bool(self.groq_api_key)
             and self.groq_api_key not in ("", "your-key-here")
             and self.llm_provider in ("groq", "hybrid")
+        )
+
+    @property
+    def is_nvidia_enabled(self) -> bool:
+        """Return True when the NVIDIA NIM pool is configured and permitted."""
+        return (
+            bool(self.nvidia_api_key)
+            and self.nvidia_api_key not in ("", "your-key-here")
+            and self.llm_provider in ("groq", "hybrid", "nvidia")
+        )
+
+    @property
+    def is_groq_secondary_enabled(self) -> bool:
+        """Return True only when a genuinely separate Groq pool is configured.
+
+        Groq enforces rate limits per organization, so a second key from the
+        same organization is not a second pool.  An identical credential is
+        therefore rejected rather than routed as a fallback that would fail for
+        exactly the same reason as the primary.
+        """
+        secondary = self.groq_secondary_api_key
+        return (
+            self.is_groq_enabled
+            and bool(secondary)
+            and secondary not in ("", "your-key-here")
+            and secondary != self.groq_api_key
         )

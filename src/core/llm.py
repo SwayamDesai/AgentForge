@@ -4,12 +4,16 @@ Patterns implemented
 --------------------
 Circuit Breaker  — after 5 failures in 60 s the circuit opens; single test call
                    after a 30 s cooldown (half-open); closes on success.
+Retry backoff    — honours ``Retry-After`` when present, otherwise exponential,
+                   and always adds jitter so limited callers do not retry in
+                   synchronized waves.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 from collections import deque
@@ -152,11 +156,19 @@ class LLMProvider:
         import ollama as _ollama
         self._ollama_client = _ollama.Client(host=settings.ollama_base_url)
         self._groq_client = None
+        self._groq_secondary_client = None
         if settings.is_groq_enabled:
             from groq import AsyncGroq
             # Central gateway owns Retry-After, retry budgets, fallback and
             # telemetry; disable the SDK's hidden retry/sleep loop.
             self._groq_client = AsyncGroq(api_key=settings.groq_api_key, max_retries=0)
+            if settings.is_groq_secondary_enabled:
+                self._groq_secondary_client = AsyncGroq(
+                    api_key=settings.groq_secondary_api_key, max_retries=0
+                )
+        # NIM speaks the OpenAI wire format, so it needs no SDK of its own. The
+        # client is created lazily inside the running loop and closed by aclose().
+        self._nvidia_client: Any = None
         self._claude_client = None
         if settings.is_claude_enabled:
             import anthropic as _anthropic
@@ -164,6 +176,10 @@ class LLMProvider:
 
         self._ollama_cb = CircuitBreaker("ollama")
         self._groq_cb = CircuitBreaker("groq")
+        # Independent breaker: one exhausted organization must not disable the
+        # other, which is the entire point of having a second pool.
+        self._groq_secondary_cb = CircuitBreaker("groq_secondary")
+        self._nvidia_cb = CircuitBreaker("nvidia")
         self._claude_cb = CircuitBreaker("claude")
         self.router = ModelRouter(settings)
         self.token_ledger = TokenLedger(settings.llm_task_token_budget)
@@ -188,6 +204,7 @@ class LLMProvider:
             "embedding_batches": 0,
             "rate_limit_retries": 0,
             "rate_limit_exhaustions": 0,
+            "rate_limit_pool_switches": 0,
         }
         self._task_metrics: dict[str, dict[str, int]] = {}
 
@@ -442,17 +459,26 @@ class LLMProvider:
                         raise
                     if kind != "transient":
                         raise
+                    if (
+                        _is_rate_limit_error(exc)
+                        or isinstance(exc, CircuitBreakerOpen)
+                    ) and candidate_index + 1 < len(candidates):
+                        # A rate limit or an open breaker means this pool has
+                        # nothing to give right now.  Another pool is strictly
+                        # better than sleeping on one that will refuse instantly.
+                        self._bump("rate_limit_pool_switches", task_key)
+                        break
                     if attempt + 1 < max_attempts:
                         retries += 1
                         self._bump("transient_retries", task_key)
                         if _is_rate_limit_error(exc):
                             self._bump("rate_limit_retries", task_key)
-                        delay = (
+                        base_delay = (
                             retry_after
                             if retry_after is not None
                             else self.settings.llm_retry_base_delay_seconds * (2**attempt)
                         )
-                        await asyncio.sleep(delay)
+                        await asyncio.sleep(_jittered_delay(base_delay))
                         continue
                     break
         if last_error:
@@ -470,8 +496,13 @@ class LLMProvider:
         max_output_tokens: int,
         deterministic: bool = False,
     ) -> LLMResponse:
-        if candidate.provider == ProviderName.GROQ:
+        if candidate.provider in {ProviderName.GROQ, ProviderName.GROQ_SECONDARY}:
             return await self._generate_groq(
+                messages, tools, span_name, candidate.model, max_output_tokens, deterministic,
+                secondary=candidate.provider == ProviderName.GROQ_SECONDARY,
+            )
+        if candidate.provider == ProviderName.NVIDIA:
+            return await self._generate_nvidia(
                 messages, tools, span_name, candidate.model, max_output_tokens, deterministic
             )
         if candidate.provider == ProviderName.CLAUDE:
@@ -853,12 +884,20 @@ class LLMProvider:
         model: str | None = None,
         max_output_tokens: int | None = None,
         deterministic: bool = False,
+        secondary: bool = False,
     ) -> LLMResponse:
-        """Generate with Groq's OpenAI-compatible chat API."""
-        assert self._groq_client is not None
+        """Generate with Groq's OpenAI-compatible chat API.
 
-        if not self._groq_cb.call_allowed():
-            raise CircuitBreakerOpen("Groq circuit breaker is open")
+        ``secondary`` selects the second organization's credential and its own
+        circuit breaker; everything else about the call is identical.
+        """
+        client = self._groq_secondary_client if secondary else self._groq_client
+        breaker = self._groq_secondary_cb if secondary else self._groq_cb
+        pool = "groq_secondary" if secondary else "groq"
+        assert client is not None
+
+        if not breaker.call_allowed():
+            raise CircuitBreakerOpen(f"{pool} circuit breaker is open")
 
         model = model or self.settings.groq_model
         api_messages = self._convert_messages_to_openai(messages)
@@ -879,14 +918,19 @@ class LLMProvider:
 
         start = time.perf_counter()
         try:
-            raw = await self._groq_client.chat.completions.create(**kwargs)
+            raw = await client.chat.completions.create(**kwargs)
         except Exception as exc:
             if _provider_error(exc)[0] == "transient":
-                self._groq_cb.record_failure()
-            logger.error("groq.generate_error", model=model, error_type=type(exc).__name__)
+                breaker.record_failure()
+            logger.error(
+                "groq.generate_error",
+                pool=pool,
+                model=model,
+                error_type=type(exc).__name__,
+            )
             raise
 
-        self._groq_cb.record_success()
+        breaker.record_success()
         elapsed = time.perf_counter() - start
         message = raw.choices[0].message
         content = message.content or ""
@@ -916,6 +960,118 @@ class LLMProvider:
         }
         logger.info(
             "groq.generate",
+            pool=pool,
+            model=model,
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            tool_calls=len(tool_calls),
+            elapsed_s=round(elapsed, 3),
+        )
+        if self._tracer:
+            self._tracer.log_generation(
+                span_name, model, messages, content, usage, 0.0, elapsed
+            )
+        return LLMResponse(
+            content=content,
+            tool_calls=tool_calls,
+            model=model,
+            usage=usage,
+            cost_usd=0.0,
+        )
+
+    # ── NVIDIA NIM backend ───────────────────────────────────────────────────
+
+    def _ensure_nvidia_client(self) -> Any:
+        if self._nvidia_client is None:
+            import httpx
+
+            self._nvidia_client = httpx.AsyncClient(
+                base_url=self.settings.nvidia_base_url.rstrip("/"),
+                headers={
+                    "Authorization": f"Bearer {self.settings.nvidia_api_key}",
+                    "Accept": "application/json",
+                },
+                timeout=self.settings.nvidia_timeout_seconds,
+            )
+        return self._nvidia_client
+
+    async def aclose(self) -> None:
+        """Release provider connections owned by this gateway."""
+        if self._nvidia_client is not None:
+            await self._nvidia_client.aclose()
+            self._nvidia_client = None
+
+    async def _generate_nvidia(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        span_name: str = "llm_generation",
+        model: str | None = None,
+        max_output_tokens: int | None = None,
+        deterministic: bool = False,
+    ) -> LLMResponse:
+        """Generate through NVIDIA NIM's OpenAI-compatible chat completions API."""
+        if not self._nvidia_cb.call_allowed():
+            raise CircuitBreakerOpen("NVIDIA circuit breaker is open")
+
+        model = model or self.settings.nvidia_model
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": self._convert_messages_to_openai(messages),
+            "max_tokens": max_output_tokens or self.settings.llm_large_output_token_limit,
+            "temperature": 0.0 if deterministic else 0.2,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = self._convert_tools_to_ollama(tools)
+
+        client = self._ensure_nvidia_client()
+        start = time.perf_counter()
+        try:
+            response = await client.post("/chat/completions", json=payload)
+            # HTTPStatusError carries .response, so the shared classifier reads
+            # its status code and Retry-After exactly as it does for the SDKs.
+            response.raise_for_status()
+            raw = response.json()
+        except Exception as exc:
+            if _provider_error(exc)[0] == "transient":
+                self._nvidia_cb.record_failure()
+            logger.error(
+                "nvidia.generate_error", model=model, error_type=type(exc).__name__
+            )
+            raise
+
+        self._nvidia_cb.record_success()
+        elapsed = time.perf_counter() - start
+        choices = raw.get("choices") or [{}]
+        message = choices[0].get("message") or {}
+        content = message.get("content") or ""
+        tool_calls: list[ToolCall] = []
+        for tool_call in message.get("tool_calls") or []:
+            function = tool_call.get("function", {})
+            arguments = function.get("arguments", {})
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    arguments = {}
+            if isinstance(arguments, dict):
+                tool_calls.append(
+                    ToolCall(tool_name=function.get("name", ""), arguments=arguments)
+                )
+
+        if not tool_calls and content and tools:
+            tool_calls = self._extract_text_tool_calls(content, tools)
+            if tool_calls:
+                content = ""
+
+        usage_raw = raw.get("usage") or {}
+        usage = {
+            "prompt_tokens": int(usage_raw.get("prompt_tokens", 0) or 0),
+            "completion_tokens": int(usage_raw.get("completion_tokens", 0) or 0),
+        }
+        logger.info(
+            "nvidia.generate",
             model=model,
             prompt_tokens=usage["prompt_tokens"],
             completion_tokens=usage["completion_tokens"],
@@ -1099,6 +1255,22 @@ def _token_upper_bound(
         default=str,
     )
     return max(1, len(serialized.encode("utf-8")))
+
+
+_RETRY_JITTER_RATIO = 0.3
+
+
+def _jittered_delay(base_delay: float) -> float:
+    """Spread retries so limited callers do not retry in synchronized waves.
+
+    Jitter is applied to a server-supplied ``Retry-After`` as well, because every
+    rate-limited caller receives the same value and would otherwise return at the
+    same instant and re-trigger the limit.
+    """
+    bounded = max(0.0, float(base_delay))
+    if bounded == 0.0:
+        return 0.0
+    return bounded + random.uniform(0.0, bounded * _RETRY_JITTER_RATIO)
 
 
 def _usage_tokens(usage: dict[str, Any]) -> tuple[int, int]:
