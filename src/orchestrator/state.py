@@ -41,6 +41,8 @@ class OrchestratorState(TypedDict, total=False):
     localization: dict[str, Any]
     # Bounded implementer conversation carried across repair attempts, plus the
     # feedback that opened the current attempt.
+    # Set when an attempt produced nothing; cleared by a successful attempt.
+    coding_failed: str
     coding_conversation: list[dict[str, Any]]
     coding_feedback: str
     # Structural blast-radius classification plus the human-gate outcome.

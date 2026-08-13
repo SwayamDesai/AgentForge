@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     # provider is routed as an escalation and fallback, never inside hot loops.
     nvidia_api_key: str = ""
     nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
-    nvidia_model: str = "zai-org/glm-5.2"
+    nvidia_model: str = "z-ai/glm-5.2"
     nvidia_coding_model: str = ""
     nvidia_timeout_seconds: int = Field(default=180, ge=10, le=600)
 

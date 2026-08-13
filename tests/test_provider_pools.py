@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from src.core.config import Settings
+from src.core.models import Task
 from src.core.llm import LLMProvider
 from src.core.model_routing import ModelRole, ModelRouter, ProviderName
 
@@ -253,3 +254,48 @@ async def test_an_open_breaker_switches_pool_instead_of_sleeping(
     assert fallbacks == 1
     assert retries == 0
     assert slept == []
+
+
+def test_every_agent_type_routes_to_a_purposeful_role() -> None:
+    """A role left unmapped silently uses the general model and no cache."""
+    from src.core.models import AgentType
+    from src.agents.base import BaseAgent
+
+    class _Probe(BaseAgent):
+        @property
+        def system_prompt(self) -> str:
+            return "p"
+
+    task = Task(title="t", description="d")
+    roles = {
+        agent_type: _Probe(agent_type, MagicMock(), MagicMock(), MagicMock())._model_role(task)
+        for agent_type in AgentType
+    }
+
+    assert roles[AgentType.CODING] == ModelRole.CODING
+    assert roles[AgentType.REVIEW] == ModelRole.REVIEW
+    assert roles[AgentType.SECURITY] == ModelRole.SECURITY
+    # Authoring an acceptance test is code writing, not general chat.
+    assert roles[AgentType.TESTING] == ModelRole.CODING
+    # Ranking candidates is cheap, cacheable classification.
+    assert roles[AgentType.ORCHESTRATOR] == ModelRole.CLASSIFICATION
+    assert ModelRole.GENERAL not in {
+        roles[AgentType.CODING],
+        roles[AgentType.TESTING],
+        roles[AgentType.ORCHESTRATOR],
+    }
+
+
+def test_a_repair_is_routed_as_a_repair_not_as_first_coding() -> None:
+    from src.core.models import AgentType
+    from src.agents.base import BaseAgent
+
+    class _Probe(BaseAgent):
+        @property
+        def system_prompt(self) -> str:
+            return "p"
+
+    agent = _Probe(AgentType.CODING, MagicMock(), MagicMock(), MagicMock())
+    retry = Task(title="t", description="d", metadata={"is_retry": True})
+
+    assert agent._model_role(retry) == ModelRole.REPAIR

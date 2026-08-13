@@ -349,3 +349,76 @@ def test_continued_messages_preserves_order_and_adds_the_instruction() -> None:
 
 def test_an_empty_conversation_bounds_to_nothing() -> None:
     assert _bounded_conversation([]) == []
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_wrote_nothing_is_retried_not_abandoned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model turn that returned prose instead of a tool call is retryable.
+
+    Observed on a live run: the coder fell back to a local model that emitted no
+    tool call, so the attempt changed nothing.  That is a gate that did not pass,
+    not a broken system.
+    """
+    orchestrator = _orchestrator(tmp_path, retries=1)
+    attempts = 0
+
+    async def coding(task: Task, tools: Any = None, **kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Reads, then answers in prose: nothing is written.
+            await tools.execute("read_file", {"file_path": "solution.py"})
+            return {"summary": "I would add the function"}
+        await tools.execute(
+            "write_file", {"file_path": "solution.py", "content": "VALUE = 1\n"}
+        )
+        return {"summary": "implemented"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _container_result(0, command)),
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Empty", description="add a value"))
+
+    assert result["status"] == "completed"
+    assert attempts == 2
+    assert result["retry_counts"] == {"coding": 1}
+    assert [item["gate"] for item in result["progress_history"]] == ["coding"]
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_keeps_writing_nothing_is_blocked_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator = _orchestrator(tmp_path, retries=1)
+    attempts = 0
+
+    async def coding(task: Task, tools: Any = None, **kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        await tools.execute("read_file", {"file_path": "solution.py"})
+        return {"summary": "still just talking"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Empty", description="add a value"))
+
+    assert result["status"] == "blocked"
+    # Two identical empty attempts are a stall, which is the more actionable
+    # reason, and it names the gate that produced it.
+    assert "no progress" in result["error"]
+    assert "coding gate" in result["error"]
+    assert attempts == 2
+    assert result["agent_results"]["coding"]["summary"] == "still just talking"

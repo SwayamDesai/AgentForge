@@ -244,6 +244,12 @@ class BaseAgent:
             AgentType.REVIEW: ModelRole.REVIEW,
             AgentType.SECURITY: ModelRole.SECURITY,
             AgentType.DOCUMENTATION: ModelRole.SUMMARIZATION,
+            # Authoring an acceptance test is writing code, so it routes to the
+            # coding model rather than to the general one.
+            AgentType.TESTING: ModelRole.CODING,
+            # Ranking candidate files is a cheap read-only classification, so it
+            # uses the small model and is cacheable per repository revision.
+            AgentType.ORCHESTRATOR: ModelRole.CLASSIFICATION,
         }.get(self.agent_type, ModelRole.GENERAL)
 
     # ------------------------------------------------------------------

@@ -883,8 +883,20 @@ class Orchestrator:
                     result.get("error")
                     or "Coding produced no observed workspace change in this attempt"
                 )
+                # An empty or failed attempt is a gate that did not pass, not a
+                # broken system: a model turn that returned prose instead of a
+                # tool call is exactly what a bounded retry exists for.  Routing
+                # decides whether budget remains.
                 return {
-                    **_failure_update(state, f"Coding failed: {reason}"),
+                    "status": TaskStatus.EXECUTING.value,
+                    "error": None,
+                    "coding_failed": f"Coding failed: {reason}",
+                    "progress_history": _record_progress(
+                        state,
+                        gate="coding",
+                        digest=_artifact_digest(changes),
+                        signature=_signature("coding", reason),
+                    ),
                     "agent_results": {"coding": result},
                     "coding_conversation": conversation or state.get("coding_conversation", []),
                     "changed_files": changes,
@@ -900,6 +912,7 @@ class Orchestrator:
                 )
             return {
                 "agent_results": {"coding": result},
+                "coding_failed": "",
                 "coding_conversation": conversation or state.get("coding_conversation", []),
                 "changed_files": changes,
                 "artifact_digest": _artifact_digest(changes),
@@ -1312,7 +1325,9 @@ class Orchestrator:
                     },
                 }
             )
-            run = run_from(state).transition_to(RunStatus.EXECUTING)
+            # Repair is now reachable directly from an empty coding attempt, where
+            # the run is already executing; re-entering a status is not a move.
+            run = _enter_status(run_from(state), RunStatus.EXECUTING)
             return {
                 "task_data": repair_task.model_dump(mode="json"),
                 "run_data": run.model_dump(mode="json"),
@@ -1472,7 +1487,11 @@ class Orchestrator:
             }
 
         def after_coding(state: OrchestratorState) -> str:
-            return _ROUTE_BLOCKED if _state_halted(state) else _ROUTE_CHECKS
+            if _state_halted(state):
+                return _ROUTE_BLOCKED
+            if state.get("coding_failed"):
+                return _repair_or_block(state, orch.settings.max_agent_retries)
+            return _ROUTE_CHECKS
 
         def after_planning(state: OrchestratorState) -> str:
             return _ROUTE_BLOCKED if _state_halted(state) else _ROUTE_SPEC
@@ -1541,7 +1560,14 @@ class Orchestrator:
             {"coding": "coding", _ROUTE_BLOCKED: "blocked"},
         )
         builder.add_conditional_edges(
-            "coding", after_coding, {_ROUTE_CHECKS: "checks", _ROUTE_BLOCKED: "blocked"}
+            "coding",
+            after_coding,
+            {
+                _ROUTE_CHECKS: "checks",
+                # An attempt that wrote nothing is retryable within budget.
+                _ROUTE_REPAIR: "repair",
+                _ROUTE_BLOCKED: "blocked",
+            },
         )
         builder.add_conditional_edges(
             "checks",
@@ -2255,6 +2281,8 @@ def _blocked_reason(state: OrchestratorState) -> str:
             f"Repair made no progress: the {history[-1].get('gate')} gate produced an "
             "identical failure against an identical artifact set"
         )
+    if state.get("coding_failed"):
+        return str(state["coding_failed"])
     results = state.get("agent_results", {})
     for gate, label in (("testing", "Verification"), ("static_checks", "Static check")):
         outcome = results.get(gate, {})
@@ -2325,6 +2353,12 @@ def _repair_or_block(state: OrchestratorState, maximum: int) -> str:
 def _collect_feedback(state: OrchestratorState) -> str:
     results = state.get("agent_results", {})
     lines: list[str] = []
+    coding_failure = state.get("coding_failed")
+    if coding_failure:
+        lines.append(
+            f"{coding_failure}. You must actually call write_file with the full "
+            "file content; describing the change is not a change."
+        )
     static_checks = results.get("static_checks", {})
     if static_checks and static_checks.get("success") is not True:
         lines.append(

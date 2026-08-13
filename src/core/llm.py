@@ -1036,8 +1036,15 @@ class LLMProvider:
         except Exception as exc:
             if _provider_error(exc)[0] == "transient":
                 self._nvidia_cb.record_failure()
+            # Status and a short body excerpt: an HTTPStatusError alone does not
+            # say whether the pool is rate limited, out of credit, or misrouted.
+            response_obj = getattr(exc, "response", None)
             logger.error(
-                "nvidia.generate_error", model=model, error_type=type(exc).__name__
+                "nvidia.generate_error",
+                model=model,
+                error_type=type(exc).__name__,
+                status_code=getattr(response_obj, "status_code", None),
+                detail=(getattr(response_obj, "text", "") or "")[:200],
             )
             raise
 
