@@ -45,7 +45,7 @@ Design documents:
 The current implementation includes:
 
 - a LangGraph workflow with typed planning, a specification gate that authors and observes a failing acceptance test, deterministic candidate-file localization, coding, observed artifact manifests, containerized syntax/lint checks, advisory review with fail-closed blocking security findings, deterministic container testing, and bounded repair with stall detection;
-- three independent inference pools (two Groq organizations and NVIDIA NIM) with per-pool circuit breakers, immediate pool switching on rate limits, and repair escalation to the strongest pool;
+- three independent inference pools (two Groq organizations and NVIDIA NIM) with per-pool token-bucket pacing over tokens-per-minute and requests-per-minute, per-pool circuit breakers, immediate pool switching on rate limits, and repair escalation to the strongest pool;
 - enforced per-run budgets for wall clock, model calls, and tool calls, checked at every node boundary and reported as a blocked run rather than an internal failure;
 - structural risk tiering by sensitive path tokens, deletions, and change size, with a signed one-use human approval required before a risky change completes and an opt-in review skip for trivial ones;
 - repair attempts that continue the implementer's bounded conversation instead of restarting it, so a retry reacts to the new failure rather than rediscovering the repository;

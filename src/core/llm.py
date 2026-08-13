@@ -24,6 +24,7 @@ import structlog
 from pydantic import BaseModel, ValidationError
 
 from src.cache.inference import ExactInferenceCache
+from src.core.rate_limiter import ProviderRateLimiter, RateLimitUnsatisfiable
 from src.core.config import Settings
 from src.core.model_routing import (
     GenerationOutcome,
@@ -181,6 +182,7 @@ class LLMProvider:
         self._groq_secondary_cb = CircuitBreaker("groq_secondary")
         self._nvidia_cb = CircuitBreaker("nvidia")
         self._claude_cb = CircuitBreaker("claude")
+        self._rate_limiters = _build_rate_limiters(settings)
         self.router = ModelRouter(settings)
         self.token_ledger = TokenLedger(settings.llm_task_token_budget)
         self.exact_cache = ExactInferenceCache(
@@ -205,6 +207,8 @@ class LLMProvider:
             "rate_limit_retries": 0,
             "rate_limit_exhaustions": 0,
             "rate_limit_pool_switches": 0,
+            "rate_limit_paced_calls": 0,
+            "rate_limit_paced_ms": 0,
         }
         self._task_metrics: dict[str, dict[str, int]] = {}
 
@@ -421,6 +425,26 @@ class LLMProvider:
             if candidate_index:
                 self._bump("fallbacks", task_key)
             for attempt in range(max_attempts):
+                try:
+                    await self._pace(
+                        candidate,
+                        estimated_input
+                        + min(
+                            max_output_tokens,
+                            self.settings.provider_rate_limit_output_estimate,
+                        ),
+                        task_key,
+                    )
+                except RateLimitUnsatisfiable as exc:
+                    # This pool cannot serve the call in time; try the next one
+                    # rather than sleeping against a limit that will not clear.
+                    last_error = exc
+                    logger.warning(
+                        "rate_limit_pool_skipped",
+                        pool=candidate.provider.value,
+                        reason=str(exc),
+                    )
+                    break
                 reservation = await self.token_ledger.reserve(
                     task_key, reservation_input, max_output_tokens
                 )
@@ -540,6 +564,25 @@ class LLMProvider:
         return await asyncio.gather(
             *(one(index, request) for index, request in enumerate(requests))
         )
+
+    async def _pace(
+        self, candidate: RouteCandidate, cost: int, task_key: str
+    ) -> None:
+        """Wait for this pool's allowance before spending a call on it."""
+        limiter = self._rate_limiters.get(candidate.provider)
+        if limiter is None or not limiter.enabled:
+            return
+        waited = await limiter.acquire(cost)
+        if waited > 0:
+            self._bump("rate_limit_paced_calls", task_key)
+            self._bump("rate_limit_paced_ms", task_key, int(waited * 1000))
+
+    def rate_limiter_snapshot(self) -> dict[str, dict[str, float]]:
+        return {
+            provider.value: limiter.snapshot()
+            for provider, limiter in self._rate_limiters.items()
+            if limiter.enabled
+        }
 
     def metrics_snapshot(self) -> dict[str, int]:
         return dict(self._metrics)
@@ -1222,6 +1265,37 @@ class LLMProvider:
             else:
                 converted.append(tool)
         return converted
+
+
+def _build_rate_limiters(
+    settings: Settings,
+) -> dict[ProviderName, ProviderRateLimiter]:
+    """One limiter per pool: separate credentials mean separate allowances."""
+    configured = {
+        ProviderName.GROQ: (
+            settings.groq_tokens_per_minute,
+            settings.groq_requests_per_minute,
+        ),
+        ProviderName.GROQ_SECONDARY: (
+            settings.groq_secondary_tokens_per_minute,
+            settings.groq_secondary_requests_per_minute,
+        ),
+        ProviderName.NVIDIA: (
+            settings.nvidia_tokens_per_minute,
+            settings.nvidia_requests_per_minute,
+        ),
+    }
+    if not settings.provider_rate_limit_enabled:
+        return {}
+    return {
+        provider: ProviderRateLimiter(
+            provider.value,
+            tokens_per_minute=tokens,
+            requests_per_minute=requests,
+            max_wait_seconds=settings.provider_rate_limit_max_wait_seconds,
+        )
+        for provider, (tokens, requests) in configured.items()
+    }
 
 
 def _coerce_role(

@@ -135,6 +135,24 @@ class Settings(BaseSettings):
     inference_exact_cache_max_entries: int = Field(default=512, ge=1, le=10000)
     inference_prompt_version: str = "v1"
 
+    # ── Client-side pacing ───────────────────────────────────────────────────
+    # A semaphore caps concurrency; these cap throughput.  Set them to the pool's
+    # published limits so the gateway waits instead of being refused: a refusal
+    # still charges the run's token budget and pushes the breaker toward opening.
+    provider_rate_limit_enabled: bool = True
+    # Pacing reserves the prompt plus an *expected* completion, not the maximum
+    # one. A per-minute allowance counts tokens actually produced, so reserving
+    # the ceiling would make an ordinary call look unaffordable on a small tier.
+    # Under-reserving occasionally costs a 429, which retry and fallback absorb.
+    provider_rate_limit_output_estimate: int = Field(default=768, ge=0, le=32_768)
+    provider_rate_limit_max_wait_seconds: float = Field(default=45.0, ge=0, le=600)
+    groq_tokens_per_minute: int = Field(default=8_000, ge=0, le=10_000_000)
+    groq_requests_per_minute: int = Field(default=30, ge=0, le=100_000)
+    groq_secondary_tokens_per_minute: int = Field(default=8_000, ge=0, le=10_000_000)
+    groq_secondary_requests_per_minute: int = Field(default=30, ge=0, le=100_000)
+    nvidia_tokens_per_minute: int = Field(default=0, ge=0, le=10_000_000)
+    nvidia_requests_per_minute: int = Field(default=40, ge=0, le=100_000)
+
     # ── Model reliability and token budgets ─────────────────────────────────
     llm_task_token_budget: int = Field(default=60_000, ge=1_000, le=2_000_000)
     llm_call_input_token_limit: int = Field(default=30_000, ge=256, le=500_000)
