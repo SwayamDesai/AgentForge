@@ -123,10 +123,19 @@ class ProviderRateLimiter:
             return 0.0
         requested = max(1.0, float(cost))
         if self._token_bucket is not None and requested > self._token_bucket.capacity:
-            raise RateLimitUnsatisfiable(
-                f"A {int(requested)}-token call cannot fit {self.name}'s "
-                f"{int(self._token_bucket.capacity)}-token allowance"
+            # Larger than the whole allowance: pacing cannot help, but refusing
+            # would mean the call is never made at all.  Providers meter over a
+            # rolling window and often accept a burst, and the 429 path already
+            # handles a refusal.  Spend what is available and let them decide.
+            logger.warning(
+                "rate_limit_call_exceeds_allowance",
+                pool=self.name,
+                cost=int(requested),
+                capacity=int(self._token_bucket.capacity),
             )
+            async with self._lock:
+                self._consume(self._token_bucket.capacity)
+            return 0.0
         waited = 0.0
         while True:
             async with self._lock:
@@ -149,8 +158,36 @@ class ProviderRateLimiter:
                     f"{self.max_wait_seconds:.0f}s pacing limit allows"
                 )
             # Sleep outside the lock so other callers can be served meanwhile.
+            started = time.monotonic()
             await asyncio.sleep(delay)
-            waited += delay
+            # Observed elapsed, not the requested delay: a loaded loop overshoots,
+            # and the pacing limit must bound real wall time.
+            waited += max(delay, time.monotonic() - started)
+
+    async def refund(self, cost: int) -> None:
+        """Return an allowance reserved for a call that was never made.
+
+        A connection error or an open breaker spends nothing at the provider, so
+        holding the debit would pace the very retries meant to recover the run.
+        A 429 is not refunded: the provider counted that one.
+        """
+        if not self.enabled:
+            return
+        requested = max(1.0, float(cost))
+        async with self._lock:
+            now = time.monotonic()
+            if self._token_bucket is not None:
+                self._token_bucket._refill(now)
+                self._token_bucket.available = min(
+                    self._token_bucket.capacity,
+                    self._token_bucket.available + requested,
+                )
+            if self._request_bucket is not None:
+                self._request_bucket._refill(now)
+                self._request_bucket.available = min(
+                    self._request_bucket.capacity,
+                    self._request_bucket.available + 1.0,
+                )
 
     def snapshot(self) -> dict[str, float]:
         now = time.monotonic()

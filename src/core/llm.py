@@ -424,17 +424,22 @@ class LLMProvider:
         for candidate_index, candidate in enumerate(candidates):
             if candidate_index:
                 self._bump("fallbacks", task_key)
+            breaker = self._breaker_for(candidate.provider)
+            if breaker is not None and not breaker.call_allowed():
+                # Checked before pacing: sleeping for a pool that will refuse in
+                # 0 ms is pure latency, and the allowance would be spent for
+                # nothing.
+                last_error = CircuitBreakerOpen(
+                    f"{candidate.provider.value} circuit breaker is open"
+                )
+                continue
             for attempt in range(max_attempts):
                 try:
-                    await self._pace(
-                        candidate,
-                        estimated_input
-                        + min(
-                            max_output_tokens,
-                            self.settings.provider_rate_limit_output_estimate,
-                        ),
-                        task_key,
+                    paced_cost = estimated_input + min(
+                        max_output_tokens,
+                        self.settings.provider_rate_limit_output_estimate,
                     )
+                    await self._pace(candidate, paced_cost, task_key)
                 except RateLimitUnsatisfiable as exc:
                     # This pool cannot serve the call in time; try the next one
                     # rather than sleeping against a limit that will not clear.
@@ -474,6 +479,10 @@ class LLMProvider:
                     )
                     return response, candidate, candidate_index, retries
                 except Exception as exc:
+                    if not _is_rate_limit_error(exc):
+                        # Nothing was metered at the provider, so holding the
+                        # pacing debit would throttle the recovery attempts.
+                        await self._refund_pace(candidate, paced_cost)
                     # A failed network/provider attempt can still consume input
                     # tokens; charge the conservative prompt estimate.
                     await self.token_ledger.settle(reservation, estimated_input, 0)
@@ -576,6 +585,20 @@ class LLMProvider:
         if waited > 0:
             self._bump("rate_limit_paced_calls", task_key)
             self._bump("rate_limit_paced_ms", task_key, int(waited * 1000))
+
+    def _breaker_for(self, provider: ProviderName) -> CircuitBreaker | None:
+        return {
+            ProviderName.GROQ: self._groq_cb,
+            ProviderName.GROQ_SECONDARY: self._groq_secondary_cb,
+            ProviderName.NVIDIA: self._nvidia_cb,
+            ProviderName.CLAUDE: self._claude_cb,
+            ProviderName.OLLAMA: self._ollama_cb,
+        }.get(provider)
+
+    async def _refund_pace(self, candidate: RouteCandidate, cost: int) -> None:
+        limiter = self._rate_limiters.get(candidate.provider)
+        if limiter is not None and limiter.enabled:
+            await limiter.refund(cost)
 
     def rate_limiter_snapshot(self) -> dict[str, dict[str, float]]:
         return {

@@ -81,13 +81,19 @@ async def test_requests_per_minute_is_enforced_independently(
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_can_never_fit_fails_instead_of_hanging() -> None:
-    limiter = _limiter(tokens_per_minute=4_000)
+async def test_a_call_larger_than_the_allowance_is_still_attempted() -> None:
+    """Refusing it client-side means it is never sent at all.
 
-    with pytest.raises(RateLimitUnsatisfiable) as excinfo:
-        await limiter.acquire(9_000)
+    Providers meter over a rolling window and often accept a burst, and a refusal
+    is already handled by the 429 path.  Pacing spends what it has and lets the
+    provider decide.
+    """
+    limiter = _limiter(tokens_per_minute=4_000, requests_per_minute=0)
 
-    assert "cannot fit" in str(excinfo.value)
+    waited = await limiter.acquire(9_000)
+
+    assert waited == 0.0
+    assert limiter.snapshot()["available_tokens"] == pytest.approx(0.0, abs=1.0)
 
 
 @pytest.mark.asyncio
@@ -104,7 +110,7 @@ async def test_waiting_longer_than_the_pacing_limit_is_refused() -> None:
 async def test_concurrent_callers_cannot_overspend_the_same_allowance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The state is read and written across an await, so it needs a lock."""
+    """Only what the allowance holds is granted, however many callers arrive."""
     limiter = _limiter(tokens_per_minute=6_000, requests_per_minute=0)
     granted_without_waiting = 0
 
@@ -193,19 +199,21 @@ async def test_a_paced_call_is_counted_in_task_telemetry(
 
 
 @pytest.mark.asyncio
-async def test_an_unservable_pool_is_skipped_for_the_next_one() -> None:
+async def test_a_pool_that_would_wait_too_long_is_skipped_for_the_next_one() -> None:
     """Pacing must route around a saturated pool, not stall the run on it."""
     provider = LLMProvider(
         Settings(
             llm_provider="groq",
             groq_api_key="gsk_primary",
             groq_secondary_api_key="gsk_second",
-            # The primary pool can never fit a call this size; the secondary can.
-            groq_tokens_per_minute=100,
+            groq_tokens_per_minute=3_000,
             groq_secondary_tokens_per_minute=50_000,
             groq_fallback_to_ollama=False,
+            provider_rate_limit_max_wait_seconds=1,
         )
     )
+    # Drain the primary so the next call would have to wait out a refill.
+    await provider._rate_limiters[ProviderName.GROQ].acquire(3_000)
     attempted: list[ProviderName] = []
 
     async def call_candidate(candidate: Any, *args: Any, **kwargs: Any) -> Any:
@@ -265,3 +273,133 @@ async def test_pacing_reserves_an_expected_completion_not_the_maximum() -> None:
 
     remaining = provider.rate_limiter_snapshot()["groq"]["available_tokens"]
     assert 3_000 <= remaining <= 3_300
+
+
+@pytest.mark.asyncio
+async def test_a_condemned_pool_costs_neither_a_wait_nor_an_allowance() -> None:
+    """An open breaker refuses in 0 ms, so pacing for it is pure waste."""
+    provider = LLMProvider(
+        Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_primary",
+            groq_secondary_api_key="gsk_second",
+            groq_tokens_per_minute=8_000,
+            groq_secondary_tokens_per_minute=8_000,
+            groq_fallback_to_ollama=False,
+        )
+    )
+    for _ in range(5):
+        provider._groq_cb.record_failure()
+    assert provider._groq_cb.state == "open"
+    attempted: list[ProviderName] = []
+
+    async def call_candidate(candidate: Any, *args: Any, **kwargs: Any) -> Any:
+        attempted.append(candidate.provider)
+        return MagicMock(
+            content="{}",
+            tool_calls=[],
+            model=candidate.model,
+            usage={"prompt_tokens": 10, "completion_tokens": 10},
+            cost_usd=0.0,
+            metadata={},
+        )
+
+    provider._call_candidate = AsyncMock(side_effect=call_candidate)  # type: ignore[method-assign]
+    route = provider.router.route(ModelRole.CODING)
+
+    await provider._execute_route(
+        route.candidates, [{"role": "user", "content": "hi"}], None, "coding",
+        512, 1, "task-breaker", 400, False, 1_000,
+    )
+
+    assert attempted == [ProviderName.GROQ_SECONDARY]
+    # The condemned pool's allowance is untouched.
+    snapshot = provider.rate_limiter_snapshot()
+    assert snapshot["groq"]["available_tokens"] == pytest.approx(8_000, abs=5)
+
+
+@pytest.mark.asyncio
+async def test_an_allowance_is_refunded_when_the_call_never_reached_the_provider() -> None:
+    """Otherwise a transient outage paces the retries meant to recover from it."""
+    provider = LLMProvider(
+        Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_primary",
+            groq_tokens_per_minute=8_000,
+            groq_fallback_to_ollama=False,
+            llm_transient_retry_attempts=1,
+        )
+    )
+    provider._call_candidate = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ConnectionError("connection reset")
+    )
+    route = provider.router.route(ModelRole.CODING)
+
+    with pytest.raises(ConnectionError):
+        await provider._execute_route(
+            route.candidates, [{"role": "user", "content": "hi"}], None, "coding",
+            512, 1, "task-refund", 1_000, False, 2_000,
+        )
+
+    remaining = provider.rate_limiter_snapshot()["groq"]["available_tokens"]
+    assert remaining == pytest.approx(8_000, abs=5)
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_call_keeps_its_debit() -> None:
+    """The provider counted that one, so refunding it would overspend."""
+    provider = LLMProvider(
+        Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_primary",
+            groq_tokens_per_minute=8_000,
+            groq_fallback_to_ollama=False,
+            llm_transient_retry_attempts=1,
+        )
+    )
+
+    error = RuntimeError("rate limited")
+    error.status_code = 429  # type: ignore[attr-defined]
+    provider._call_candidate = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    route = provider.router.route(ModelRole.CODING)
+
+    with pytest.raises(RuntimeError):
+        await provider._execute_route(
+            route.candidates, [{"role": "user", "content": "hi"}], None, "coding",
+            512, 1, "task-429", 1_000, False, 2_000,
+        )
+
+    remaining = provider.rate_limiter_snapshot()["groq"]["available_tokens"]
+    assert remaining < 7_500
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_reserves_an_expected_completion_not_the_ceiling() -> None:
+    """Exercised through _execute_route, so the policy itself is covered."""
+    provider = LLMProvider(
+        Settings(
+            llm_provider="groq",
+            groq_api_key="gsk_primary",
+            groq_tokens_per_minute=8_000,
+            groq_requests_per_minute=0,
+            groq_fallback_to_ollama=False,
+            provider_rate_limit_output_estimate=768,
+        )
+    )
+    provider._call_candidate = AsyncMock(  # type: ignore[method-assign]
+        return_value=MagicMock(
+            content="{}", tool_calls=[], model="m",
+            usage={"prompt_tokens": 10, "completion_tokens": 10},
+            cost_usd=0.0, metadata={},
+        )
+    )
+    route = provider.router.route(ModelRole.CODING)
+
+    await provider._execute_route(
+        route.candidates, [{"role": "user", "content": "hi"}], None, "coding",
+        # A 4,096 ceiling must not be reserved; 768 must.
+        4_096, 1, "task-estimate", 4_000, False, 8_000,
+    )
+
+    remaining = provider.rate_limiter_snapshot()["groq"]["available_tokens"]
+    assert remaining == pytest.approx(8_000 - (4_000 + 768), abs=20)

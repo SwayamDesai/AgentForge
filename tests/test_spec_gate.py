@@ -269,3 +269,263 @@ def test_spec_command_falls_back_to_the_authored_test_when_unsafe() -> None:
         _spec_test_command({"test_command": "pytest; rm -rf /"}, authored)
         == "python -m pytest -q tests/test_x.py"
     )
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_acceptance_test_cannot_produce_a_verified_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removing the test that defines the request must not satisfy the gate."""
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.spec_agent.run = AsyncMock(side_effect=_spec_writer())
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        (tmp_path / str(task.task_id) / "tests" / "test_answer.py").unlink()
+        await tools.execute(
+            "write_file",
+            {"file_path": "solution.py", "content": "def answer():\n    return 42\n"},
+        )
+        return {"summary": "implemented"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    spec_runs = 0
+
+    async def run_tests(tools: Any, command: str, *a: Any, **k: Any) -> dict[str, Any]:
+        nonlocal spec_runs
+        if "tests/test_answer.py" in command:
+            spec_runs += 1
+            return _container_result(1, command)
+        return _container_result(0, command)
+
+    monkeypatch.setattr("src.orchestrator.graph._run_tests", run_tests)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Delete", description="answer() -> 42"))
+
+    assert result["status"] == "blocked"
+    assert "deleted after it was authored" in result["error"]
+    assert result["final_output"] is None
+
+
+@pytest.mark.asyncio
+async def test_rewriting_the_acceptance_test_cannot_produce_a_verified_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.spec_agent.run = AsyncMock(side_effect=_spec_writer())
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        await tools.execute(
+            "write_file",
+            {"file_path": "tests/test_answer.py", "content": "def test_answer():\n    pass\n"},
+        )
+        return {"summary": "weakened the test"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _container_result(
+            1 if "tests/test_answer.py" in command else 0, command
+        )),
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Weaken", description="answer() -> 42"))
+
+    assert result["status"] == "blocked"
+    assert "modified after it was authored" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_still_failing_acceptance_test_blocks_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repository suite passing is not evidence that the request was met."""
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.spec_agent.run = AsyncMock(side_effect=_spec_writer())
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        await tools.execute(
+            "write_file",
+            {"file_path": "solution.py", "content": "def answer():\n    return 0\n"},
+        )
+        return {"summary": "wrong implementation"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        # The authored test never passes; the repository command always does.
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _container_result(
+            1 if "tests/test_answer.py" in command else 0, command
+        )),
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Wrong", description="answer() -> 42"))
+
+    assert result["status"] == "blocked"
+    assert "still fails after the change" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_never_completes_does_not_destroy_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An advisory step's transport failure is less severe than a bad verdict."""
+    orchestrator = _orchestrator(tmp_path, spec_enabled=False)
+    orchestrator.review_agent.run = AsyncMock(return_value={"error": "timed out"})
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        await tools.execute(
+            "write_file", {"file_path": "solution.py", "content": "VALUE = 1\n"}
+        )
+        return {"summary": "done"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _container_result(0, command)),
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    result = await orchestrator.run(Task(title="Timeout", description="add a value"))
+
+    assert result["status"] == "completed"
+    output = result["final_output"]
+    review_criterion = next(
+        item
+        for item in output["acceptance_criteria"]
+        if "reviewed and findings recorded" in item["description"]
+    )
+    assert review_criterion["status"] == "unknown"
+    risks = [item["description"] for item in output["terminal_decision"]["unresolved_risks"]]
+    assert any("Code review did not complete" in item for item in risks)
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_static_check_is_reported_unknown_not_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hard gate that executed nothing must not read as passing evidence."""
+    orchestrator = _orchestrator(tmp_path, spec_enabled=False)
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        await tools.execute(
+            "write_file", {"file_path": "notes.md", "content": "# notes\n"}
+        )
+        return {"summary": "docs only"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _container_result(0, command)),
+    )
+
+    result = await orchestrator.run(Task(title="Docs", description="add notes"))
+
+    assert result["status"] == "completed"
+    output = result["final_output"]
+    assert output["static_checks"]["skip_reason"] == "no_changed_python_artifacts"
+    lint = next(item for item in output["evidence"] if item["kind"] == "lint")
+    assert lint["result"] == "unknown"
+    static_criterion = next(
+        item
+        for item in output["acceptance_criteria"]
+        if item["verification_method"] == "command"
+    )
+    assert static_criterion["status"] == "unknown"
+    risks = [item["description"] for item in output["terminal_decision"]["unresolved_risks"]]
+    assert any("No deterministic static check ran" in item for item in risks)
+
+
+@pytest.mark.asyncio
+async def test_a_spec_authored_test_does_not_block_verified_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spec gate and verified memory must compose, not cancel each other.
+
+    The acceptance test's provenance is the spec action, so a memory contract
+    that only accepts coding-authored artifacts would silently refuse every
+    spec-enabled run.
+    """
+    from src.memory.models import MemoryLayer, MemoryScope
+    from src.memory.service import MemoryService
+    from src.memory.store import InMemoryMemoryStore
+
+    store = InMemoryMemoryStore()
+    working = MagicMock()
+    working.save = AsyncMock()
+    working.clear = AsyncMock()
+    working.close = AsyncMock()
+    memory = MemoryService(working, store)
+
+    settings = Settings(
+        workspace_dir=tmp_path,
+        memory_enabled=True,
+        max_agent_retries=0,
+    )
+    orchestrator = Orchestrator(
+        settings, MagicMock(), MagicMock(), MagicMock(), memory_service=memory
+    )
+    orchestrator.planner.plan = AsyncMock(
+        side_effect=lambda task: [
+            step.model_dump(mode="json") for step in _default_plan(task)
+        ]
+    )
+    orchestrator.review_agent.run = AsyncMock(
+        return_value={"approved": True, "comments": [], "summary": "Approved"}
+    )
+    orchestrator.security_agent.run = AsyncMock(
+        return_value={"passed": True, "findings": [], "summary": "Passed"}
+    )
+    orchestrator.spec_agent.run = AsyncMock(side_effect=_spec_writer())
+
+    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
+        await tools.execute(
+            "write_file",
+            {"file_path": "solution.py", "content": "def answer():\n    return 42\n"},
+        )
+        return {"summary": "implemented"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    spec_runs = 0
+
+    async def run_tests(tools: Any, command: str, *a: Any, **k: Any) -> dict[str, Any]:
+        nonlocal spec_runs
+        if "tests/test_answer.py" in command:
+            spec_runs += 1
+            return _container_result(1 if spec_runs == 1 else 0, command)
+        return _container_result(0, command)
+
+    monkeypatch.setattr("src.orchestrator.graph._run_tests", run_tests)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
+    )
+
+    task = Task(title="Answer", description="answer() -> 42")
+    result = await orchestrator.run(task)
+
+    assert result["status"] == "completed"
+    scope = MemoryScope(
+        repository_id=f"scratch:{task.task_id}", revision="unversioned"
+    )
+    records = [
+        record
+        for record in store.records.values()
+        if record.layer == MemoryLayer.SEMANTIC
+    ]
+    assert records, "a verified spec-enabled run must be committed to memory"
+    assert await memory.verified_test_command(scope)

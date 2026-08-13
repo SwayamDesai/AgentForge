@@ -42,6 +42,8 @@ class TaskTelemetry(BaseModel):
     provider_fallbacks: int = Field(ge=0)
     rate_limit_retries: int = Field(ge=0)
     rate_limit_exhaustions: int = Field(ge=0)
+    rate_limit_paced_calls: int = Field(ge=0)
+    rate_limit_paced_seconds: float = Field(ge=0)
     tool_calls: int = Field(ge=0)
     tool_successes: int = Field(ge=0)
     tool_failures: int = Field(ge=0)
@@ -97,6 +99,10 @@ def build_task_telemetry(
         provider_fallbacks=int(inference.get("fallbacks", 0)),
         rate_limit_retries=int(inference.get("rate_limit_retries", 0)),
         rate_limit_exhaustions=int(inference.get("rate_limit_exhaustions", 0)),
+        rate_limit_paced_calls=int(inference.get("rate_limit_paced_calls", 0)),
+        rate_limit_paced_seconds=round(
+            int(inference.get("rate_limit_paced_ms", 0)) / 1000, 1
+        ),
         tool_calls=len(observations),
         tool_successes=sum(bool(item.get("success")) for item in observations),
         tool_failures=sum(not bool(item.get("success")) for item in observations),

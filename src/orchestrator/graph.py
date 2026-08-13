@@ -718,7 +718,9 @@ class Orchestrator:
             halt = gate_error(state, task)
             if halt:
                 return halt
-            plan_context = json.dumps(state.get("plan", []), indent=2)[:10_000]
+            # The plan is deterministic, so dumping the typed model would spend
+            # hundreds of tokens on invariant UUIDs in the most expensive prompt.
+            plan_context = _plan_summary(state.get("plan", []))
             if state.get("coding_conversation"):
                 # Continuing: the model already holds the brief, the plan and the
                 # repository context.  Repeating them would waste the window and
@@ -1655,6 +1657,16 @@ def _test_command(task: Task) -> str:
     if commands and isinstance(commands[0], str) and commands[0].strip():
         return commands[0].strip()
     return _DEFAULT_TEST_COMMAND
+
+
+def _plan_summary(raw_plan: list[dict[str, Any]]) -> str:
+    """Render the plan as the objectives it expresses, not as its identities."""
+    lines = [
+        f"- {item.get('worker')}: {item.get('objective')}"
+        for item in raw_plan
+        if item.get("objective")
+    ]
+    return "\n".join(lines)[:2_000]
 
 
 def _repair_brief(feedback: str) -> str:

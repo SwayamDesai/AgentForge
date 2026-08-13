@@ -28,7 +28,6 @@ _ISOLATED_PREFIXES = (
     "RISK_",
     "HUMAN_GATE_",
     "SPEC_",
-    "LOCALIZER_",
     "STATIC_CHECK_",
     "MEMORY_",
     "TOOL_MAX_",

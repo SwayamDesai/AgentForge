@@ -32,6 +32,8 @@ class TaskPlanner:
 
     def __init__(self, settings: Settings, llm_provider: LLMProvider) -> None:
         self.settings = settings
+        # Retained so the constructor signature stays stable for callers and for
+        # a future revision that reintroduces model-chosen routing.
         self.llm = llm_provider
 
     async def plan(self, task: Task) -> list[dict[str, Any]]:
