@@ -35,10 +35,8 @@ class OrchestratorState(TypedDict, total=False):
     verification_evidence: list[dict[str, Any]]
     action_records: list[dict[str, Any]]
     acceptance_criteria: list[dict[str, Any]]
-    # Acceptance test authored before the change, plus the localizer shortlist
-    # that seeds the implementer's context.
+    # Acceptance test authored before the change.
     spec: dict[str, Any]
-    localization: dict[str, Any]
     # Bounded implementer conversation carried across repair attempts, plus the
     # feedback that opened the current attempt.
     # Set when an attempt produced nothing; cleared by a successful attempt.

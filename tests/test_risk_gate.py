@@ -26,7 +26,6 @@ def _settings(root: Path, **overrides: Any) -> Settings:
         memory_enabled=False,
         max_agent_retries=0,
         spec_enabled=False,
-        localizer_enabled=False,
         **overrides,
     )
 

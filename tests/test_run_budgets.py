@@ -27,7 +27,7 @@ def _orchestrator(root: Path, llm: Any = None, **overrides: Any) -> Orchestrator
         workspace_dir=root,
         memory_enabled=False,
         max_agent_retries=1,
-        **{"spec_enabled": False, "localizer_enabled": False, **overrides},
+        **{"spec_enabled": False, **overrides},
     )
     return Orchestrator(settings, llm or MagicMock(), MagicMock(), MagicMock())
 

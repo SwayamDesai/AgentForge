@@ -26,7 +26,6 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from src.agents.coding import CodingAgent
-from src.agents.localizer import LocalizerAgent
 from src.agents.review import ReviewAgent
 from src.agents.spec import SpecAgent
 from src.agents.security import SecurityAgent
@@ -76,7 +75,6 @@ logger = structlog.get_logger(__name__)
 _ROUTE_REPAIR = "repair"
 _ROUTE_BLOCKED = "blocked"
 _ROUTE_SPEC = "spec"
-_ROUTE_LOCALIZE = "localize"
 _ROUTE_CHECKS = "checks"
 _ROUTE_RISK_GATE = "risk_gate"
 _ROUTE_REVIEW = "review"
@@ -132,9 +130,6 @@ class Orchestrator:
         iterations = settings.max_tool_iterations
         coding_iterations = settings.coding_max_tool_iterations or iterations
         self.spec_agent = SpecAgent(
-            llm_provider, tools, rag_retriever, max_tool_iterations=iterations
-        )
-        self.localizer_agent = LocalizerAgent(
             llm_provider, tools, rag_retriever, max_tool_iterations=iterations
         )
         self.coding_agent = CodingAgent(
@@ -201,7 +196,6 @@ class Orchestrator:
             "action_records": [],
             "acceptance_criteria": [],
             "spec": {},
-            "localization": {},
             "artifact_digest": None,
             "retry_counts": {},
             "progress_history": [],
@@ -441,44 +435,6 @@ class Orchestrator:
         return task.model_copy(
             update={"metadata": {**task.metadata, "_agentforge": context}}
         )
-
-    async def _localization_candidates(
-        self, task: Task, state: dict[str, Any]
-    ) -> list[str]:
-        """Collect deterministic file candidates before any ranking happens."""
-        candidates: list[str] = []
-
-        def add(path: Any) -> None:
-            value = str(path or "").strip()
-            if value and value not in candidates:
-                candidates.append(value)
-
-        for path in state.get("spec", {}).get("authored_paths", []):
-            add(path)
-        context = task.metadata.get("_agentforge", {})
-        selection = context.get("repository", {})
-        retrieve = getattr(self.rag, "retrieve_for_task", None)
-        if callable(retrieve) and selection.get("repository_id"):
-            try:
-                retrieved = await retrieve(
-                    task.description,
-                    selection["repository_id"],
-                    selection.get("base_revision", ""),
-                )
-                for source in getattr(retrieved, "sources", []) or []:
-                    add(source)
-            except Exception as exc:
-                logger.warning(
-                    "localization_retrieval_failed",
-                    task_id=str(task.task_id),
-                    error=str(exc),
-                )
-        summary = context.get("repository_summary", {})
-        for path in summary.get("important_files", []):
-            add(path)
-        for path in summary.get("entry_points", []):
-            add(path)
-        return candidates[:40]
 
     def _verifier_command_budget(self) -> int:
         """Size the verifier's command budget for every deterministic gate.
@@ -756,64 +712,6 @@ class Orchestrator:
                 ),
             }
 
-        async def localize(state: OrchestratorState) -> dict[str, Any]:
-            """Rank candidate files so the implementer starts from evidence.
-
-            Candidates come from deterministic retrieval and the repository map;
-            the agent only prunes and orders them.  A wrong shortlist costs an
-            attempt, never correctness, so this step has no gate.
-            """
-            task = task_from(state)
-            task_dir = task_dir_for(task)
-            halt = gate_error(state, task)
-            if halt:
-                return halt
-            if not orch.settings.localizer_enabled:
-                return {
-                    "localization": {
-                        "enabled": False,
-                        "files": [],
-                        "reason": "disabled_by_configuration",
-                    }
-                }
-            candidates = await orch._localization_candidates(task, state)
-            if not candidates:
-                return {
-                    "localization": {
-                        "enabled": True,
-                        "files": [],
-                        "reason": "no_candidates",
-                    }
-                }
-            localize_task = task.model_copy(
-                update={
-                    "description": (
-                        f"{task.description}\n\n## Candidate Files\n"
-                        + "\n".join(f"- {path}" for path in candidates)
-                    )
-                }
-            )
-            result = await _safe_run(orch.localizer_agent, localize_task, "localize")
-            allowed = set(candidates)
-            # Only real, in-scope repository paths survive; a hallucinated path
-            # would send the implementer somewhere that does not exist.
-            files = [
-                path
-                for path in result.get("files", [])
-                if path in allowed and (task_dir / path).is_file()
-            ][: orch.settings.localizer_max_files]
-            return {
-                "localization": {
-                    "enabled": True,
-                    "files": files or candidates[: orch.settings.localizer_max_files],
-                    "candidates": candidates,
-                    "reason": result.get("reason", ""),
-                    "ranked_by_model": bool(files),
-                    "error": result.get("error"),
-                },
-                "agent_results": {"localization": result},
-            }
-
         async def coding(state: OrchestratorState) -> dict[str, Any]:
             task = task_from(state)
             task_dir = task_dir_for(task)
@@ -834,8 +732,7 @@ class Orchestrator:
                         "description": (
                             f"{task.description}"
                             f"{_spec_contract(state)}"
-                            f"{_candidate_files(state)}"
-                            f"\n\n## Typed Execution Plan\n{plan_context}"
+                                f"\n\n## Typed Execution Plan\n{plan_context}"
                         )
                     }
                 )
@@ -1497,9 +1394,6 @@ class Orchestrator:
             return _ROUTE_BLOCKED if _state_halted(state) else _ROUTE_SPEC
 
         def after_spec(state: OrchestratorState) -> str:
-            return _ROUTE_BLOCKED if _state_halted(state) else _ROUTE_LOCALIZE
-
-        def after_localize(state: OrchestratorState) -> str:
             return _ROUTE_BLOCKED if _state_halted(state) else "coding"
 
         def after_checks(state: OrchestratorState) -> str:
@@ -1534,7 +1428,6 @@ class Orchestrator:
         builder: StateGraph = StateGraph(OrchestratorState)
         builder.add_node("planning", planning)
         builder.add_node("spec", spec)
-        builder.add_node("localize", localize)
         builder.add_node("coding", coding)
         builder.add_node("checks", checks)
         builder.add_node("review", review)
@@ -1552,11 +1445,6 @@ class Orchestrator:
         builder.add_conditional_edges(
             "spec",
             after_spec,
-            {_ROUTE_LOCALIZE: "localize", _ROUTE_BLOCKED: "blocked"},
-        )
-        builder.add_conditional_edges(
-            "localize",
-            after_localize,
             {"coding": "coding", _ROUTE_BLOCKED: "blocked"},
         )
         builder.add_conditional_edges(
@@ -2035,15 +1923,6 @@ def _spec_contract(state: OrchestratorState) -> str:
         f"- command: {spec_state['test_command']}",
     ]
     return "\n".join(lines)
-
-
-def _candidate_files(state: OrchestratorState) -> str:
-    files = state.get("localization", {}).get("files", [])
-    if not files:
-        return ""
-    return "\n\n## Candidate Files (start here)\n" + "\n".join(
-        f"- {path}" for path in files
-    )
 
 
 def _static_check_plan(
@@ -2842,7 +2721,6 @@ def _assemble_output(
         "changed_files": changed_files,
         "artifact_digest": state.get("artifact_digest"),
         "spec": state.get("spec", {}),
-        "localization": state.get("localization", {}),
         "risk_tier": state.get("risk_tier"),
         "risk_reasons": state.get("risk_reasons", []),
         "human_gate": state.get("human_gate", {}),

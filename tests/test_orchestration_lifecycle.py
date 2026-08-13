@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,7 +27,7 @@ def _orchestrator(root: Path, retries: int = 1, **overrides: Any) -> Orchestrato
         max_agent_retries=retries,
         # These gates have dedicated suites; keeping them out here isolates the
         # lifecycle invariants under test.
-        **{"spec_enabled": False, "localizer_enabled": False, **overrides},
+        **{"spec_enabled": False, **overrides},
     )
     return Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
 
@@ -318,14 +317,16 @@ async def test_artifact_change_during_review_invalidates_approval(
 
 
 @pytest.mark.asyncio
-async def test_malformed_model_plan_falls_back_to_typed_fixed_topology() -> None:
+async def test_the_plan_is_deterministic_and_costs_no_inference() -> None:
+    """The topology is fixed, so a model cannot change it and is not asked to."""
     llm = MagicMock()
-    llm.generate = AsyncMock(return_value=SimpleNamespace(content="{}"))
+    llm.generate = AsyncMock(side_effect=AssertionError("the planner must not infer"))
     planner = TaskPlanner(Settings(), llm)
 
     raw_plan = await planner.plan(Task(title="Plan", description="Implement safely"))
     plan = [PlanStep.model_validate(item) for item in raw_plan]
 
+    llm.generate.assert_not_awaited()
     assert [item.worker for item in plan] == [
         WorkerType.SPEC,
         WorkerType.IMPLEMENTER,

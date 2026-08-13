@@ -50,7 +50,6 @@ def _orchestrator(tmp_path: Path, memory: Any = None) -> Orchestrator:
         memory_enabled=memory is not None,
         max_agent_retries=1,
         spec_enabled=False,
-        localizer_enabled=False,
     )
     llm = MagicMock()
     rag = MagicMock()

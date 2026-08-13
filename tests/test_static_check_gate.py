@@ -24,7 +24,6 @@ def _orchestrator(root: Path, retries: int = 1) -> Orchestrator:
         memory_enabled=False,
         max_agent_retries=retries,
         spec_enabled=False,
-        localizer_enabled=False,
     )
     return Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
 

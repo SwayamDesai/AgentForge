@@ -5,7 +5,7 @@
 AgentForge uses a hierarchical supervisor-worker state machine. One supervisor owns authoritative state, budgets, routing, policy checks, and termination. Workers receive bounded assignments and return structured results; they do not freely delegate or mutate global state.
 
 ```text
-plan -> spec (failing test) -> localize -> code -> observed diff -> static checks
+spec (failing test) -> code -> observed diff -> static checks
      -> review (advisory) -> container test -> risk gate -> finalize
                     ^                              |
                     +-------- bounded repair ------+
@@ -13,11 +13,9 @@ plan -> spec (failing test) -> localize -> code -> observed diff -> static check
 
 The plan is executable data. It controls which workers run, their dependencies, and the checks required before downstream steps become eligible.
 
-The lifecycle opens with a specification gate. The request is expressed as one acceptance test, which must be observed failing in the restricted container before any production code is written; a task whose acceptance cannot be observed failing is returned as underspecified rather than implemented on a guess. The spec capability may write only test files, so it cannot satisfy its own criterion, and the command it proposes must name the authored test so an unrelated pre-existing failure cannot stand in for it. The gate only closes as a pair of observations: verification re-runs the authored test and requires it to pass, having first confirmed the authored file still exists with an unchanged digest. Deleting or weakening the acceptance test therefore blocks the run instead of removing the obligation.
+The lifecycle opens with a specification gate. The request is expressed as one acceptance test, which must be observed failing in the restricted container before any production code is written; a task whose acceptance cannot be observed failing is returned as underspecified rather than implemented on a guess. The spec capability may write only test files, so it cannot satisfy its own criterion, and the command it proposes must name the authored test so an unrelated pre-existing failure cannot stand in for it. This is also the only step that defines the work: the plan itself is deterministic, because the topology is fixed and a model-written plan could not change what runs. The gate only closes as a pair of observations: verification re-runs the authored test and requires it to pass, having first confirmed the authored file still exists with an unchanged digest. Deleting or weakening the acceptance test therefore blocks the run instead of removing the obligation.
 
-A criterion whose gate could not apply to a change — no changed Python artifacts to compile, or an advisory review that never returned a verdict — is recorded as unknown and not required, together with an unresolved risk. Reporting it as verified would overstate the evidence; reporting it as a required failure would block changes the gate does not apply to. Localization then ranks deterministic retrieval and repository-map candidates into a shortlist for the implementer; it has no gate, because a wrong shortlist costs an attempt rather than correctness.
-
-Model judgement is advisory. Review findings are recorded as unresolved risks on the terminal decision and as advisory (non-required) criteria, because an unverified opinion with veto power produces false failures. The single exception is a BLOCKER-severity security finding, which fails closed: the cost of shipping a real vulnerability outweighs the cost of a false stop.
+A criterion whose gate could not apply to a change — no changed Python artifacts to compile, or an advisory review that never returned a verdict — is recorded as unknown and not required, together with an unresolved risk. Reporting it as verified would overstate the evidence; reporting it as a required failure would block changes the gate does not apply to. Model judgement is advisory. Review findings are recorded as unresolved risks on the terminal decision and as advisory (non-required) criteria, because an unverified opinion with veto power produces false failures. The single exception is a BLOCKER-severity security finding, which fails closed: the cost of shipping a real vulnerability outweighs the cost of a false stop.
 
 Gates are ordered by cost. Deterministic checks — syntax compilation of the changed Python artifacts, plus lint when the repository configures ruff — run in the same restricted executor as the tests and always precede model review, so a change that cannot compile never consumes a review or security call. Checks are scoped to the observed change set, so a repository's pre-existing violations cannot block an unrelated change, and any path that cannot be expressed as an unambiguous shell-free argument is reported as skipped rather than silently dropped.
 
@@ -50,8 +48,7 @@ flowchart TD
     TASK["User task"] --> UNDERSTAND["Understand repository"]
     UNDERSTAND --> PLAN["Create plan"]
     PLAN --> SPEC["Author failing acceptance test"]
-    SPEC --> LOCAL["Rank candidate files"]
-    LOCAL --> CODE["Implement change"]
+    SPEC --> CODE["Implement change"]
     CODE --> CHECK["Deterministic syntax and lint checks"]
     CHECK --> REVIEW["Review observed changes"]
     REVIEW --> VERIFY["Run configured tests in Docker"]
@@ -69,8 +66,7 @@ flowchart TD
 - **Explorer** — maps repository structure and retrieves directly relevant context.
 - **Planner** — defines acceptance criteria, risks, dependencies, and steps.
 - **Implementer** — applies a bounded patch to named artifacts.
-- **Spec author** — expresses the request as one acceptance test and observes it failing before implementation. Writes test files only.
-- **Localizer** — ranks deterministic candidates into a shortlist for the implementer. Holds no tools.
+- **Spec author** — expresses the request as one acceptance test and observes it failing before implementation. Writes test files only. Locating the code to change is left to the implementer's own search tools.
 - **Static checker** — runs deterministic, model-free syntax and lint commands over the observed change set before any review.
 - **Tester** — creates or updates tests and selects focused commands.
 - **Reviewer** — evaluates the actual diff and verification evidence.
@@ -87,7 +83,7 @@ LangGraph uses `AsyncPostgresSaver` in normal operation. Every task ID is its gr
 
 ## Tools and artifacts
 
-Autonomous tools are exposed through one task-and-agent-bound governance scope. Canonical Pydantic contracts validate arguments before the MCP or local fallback backend is reached. Runtime authorization—not prompt text or schema filtering—enforces least privilege: the implementer receives scoped read/write/search and approved Python verification commands; the supervisor receives read-only repository access; the verifier receives command execution only; the spec author receives read/search access plus a two-write, two-command budget so it can author one test file and observe it failing, and nothing else; planner, localizer, reviewer, and security workers receive no tools.
+Autonomous tools are exposed through one task-and-agent-bound governance scope. Canonical Pydantic contracts validate arguments before the MCP or local fallback backend is reached. Runtime authorization—not prompt text or schema filtering—enforces least privilege: the implementer receives scoped read/write/search and approved Python verification commands; the supervisor receives read-only repository access; the verifier receives command execution only; the spec author receives read/search access plus a two-write, two-command budget so it can author one test file and observe it failing, and nothing else; reviewer and security workers receive no tools.
 
 The policy rejects traversal, canonical symlink escapes, protected metadata, private-key paths, secret-like content, shell composition, and non-allowlisted executables. Consequential filesystem deletion/moves, narrow GitHub file/PR/issue writes, and browser navigation/click/fill/screenshot actions pause before execution. The runtime creates the request from the exact validated action; the local UI/API may approve or reject it. HMAC-signed tokens bind request, task, actor, tool, canonical argument hash, expiry, and nonce, and Redis atomically consumes each approval once. The token is never returned to clients, policy checks still run before approval, and Redis/signing-key failure denies the action. Broad repository pushes, repository creation, and arbitrary browser JavaScript remain unavailable. Each task gets repository-rooted filesystem/terminal MCP and an optional repository-rooted browser MCP; GitHub is an optional separately credentialed MCP. MCP subprocesses receive a minimal environment and isolated HOME rather than inherited host credentials.
 

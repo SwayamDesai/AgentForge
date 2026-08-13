@@ -263,9 +263,6 @@ class Settings(BaseSettings):
     # Turns "did no gate object?" into "is the requested behavior verified?".
     spec_enabled: bool = True
     spec_test_timeout_seconds: int = Field(default=120, ge=5, le=300)
-    # Deterministic candidate ranking for the implementer's starting context.
-    localizer_enabled: bool = True
-    localizer_max_files: int = Field(default=8, ge=1, le=40)
 
     # ── Deterministic static checks (run before model review) ────────────────
     static_check_enabled: bool = True
