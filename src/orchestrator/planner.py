@@ -38,24 +38,30 @@ class TaskPlanner:
 
     async def plan(self, task: Task) -> list[dict[str, Any]]:
         """Return the typed steps for this task's lifecycle."""
-        plan = _default_plan(task)
+        plan = _default_plan(task, self.settings)
         logger.info("plan_created", task_id=str(task.task_id), steps=len(plan))
         return [step.model_dump(mode="json") for step in plan]
 
 
-def _default_plan(task: Task) -> list[PlanStep]:
+def _default_plan(task: Task, settings: Settings) -> list[PlanStep]:
     return _build_plan(
         task,
+        settings,
         {
             "coding": "Implement the requested behavior and its tests",
             "review": "Review the observed changes for correctness and maintainability",
-            "security": "Review the observed changes for concrete security defects",
+            "security": (
+                "Scan the changed Python artifacts with a deterministic security "
+                "scanner inside the restricted executor"
+            ),
             "testing": "Run the repository's deterministic test command in isolation",
         },
     )
 
 
-def _build_plan(task: Task, objectives: dict[str, str]) -> list[PlanStep]:
+def _build_plan(
+    task: Task, settings: Settings, objectives: dict[str, str]
+) -> list[PlanStep]:
     def identity(name: str):
         return uuid5(NAMESPACE_URL, f"{task.task_id}:plan:1:{name}")
 
@@ -64,6 +70,24 @@ def _build_plan(task: Task, objectives: dict[str, str]) -> list[PlanStep]:
     static_check_id = identity("static_check")
     review_id = identity("review")
     security_id = identity("security")
+    # The security scan is a configured gate, so it is only planned when it will
+    # actually run.  A planned step nothing executes would sit FAILED forever and
+    # make the run look stalled at a gate that was switched off.
+    security_steps = (
+        [
+            PlanStep(
+                step_id=security_id,
+                plan_revision=1,
+                worker=WorkerType.SECURITY,
+                objective=objectives["security"],
+                depends_on=[coding_id],
+                required_capabilities=["run_command"],
+            )
+        ]
+        if settings.security_scan_enabled
+        else []
+    )
+    verifier_depends = [review_id, *([security_id] if security_steps else [])]
     return [
         # Authored first so the requested behavior has a deterministic definition
         # before any production code is written.
@@ -105,19 +129,13 @@ def _build_plan(task: Task, objectives: dict[str, str]) -> list[PlanStep]:
             objective=objectives["review"],
             depends_on=[static_check_id],
         ),
-        PlanStep(
-            step_id=security_id,
-            plan_revision=1,
-            worker=WorkerType.SECURITY,
-            objective=objectives["security"],
-            depends_on=[static_check_id],
-        ),
+        *security_steps,
         PlanStep(
             step_id=identity("testing"),
             plan_revision=1,
             worker=WorkerType.VERIFIER,
             objective=objectives["testing"],
-            depends_on=[review_id, security_id],
+            depends_on=verifier_depends,
             required_capabilities=["run_command"],
         ),
     ]

@@ -15,7 +15,7 @@ The plan is executable data. It controls which workers run, their dependencies, 
 
 The lifecycle opens with a specification gate. The request is expressed as one acceptance test, which must be observed failing in the restricted container before any production code is written; a task whose acceptance cannot be observed failing is returned as underspecified rather than implemented on a guess. The spec capability may write only test files, so it cannot satisfy its own criterion, and the command it proposes must name the authored test so an unrelated pre-existing failure cannot stand in for it. This is also the only step that defines the work: the plan itself is deterministic, because the topology is fixed and a model-written plan could not change what runs. The gate only closes as a pair of observations: verification re-runs the authored test and requires it to pass, having first confirmed the authored file still exists with an unchanged digest. Deleting or weakening the acceptance test therefore blocks the run instead of removing the obligation.
 
-A criterion whose gate could not apply to a change — no changed Python artifacts to compile, or an advisory review that never returned a verdict — is recorded as unknown and not required, together with an unresolved risk. Reporting it as verified would overstate the evidence; reporting it as a required failure would block changes the gate does not apply to. Model judgement is advisory. Review findings are recorded as unresolved risks on the terminal decision and as advisory (non-required) criteria, because an unverified opinion with veto power produces false failures. Security is no longer a model judgement at all: a bandit scan over the changed files, at medium severity and above, produces required evidence with an exit code behind it. A scanner can be wrong, but it is wrong reproducibly, and its finding cites a rule and a line.
+A criterion whose gate could not apply to a change — no changed Python artifacts to compile, or an advisory review that never returned a verdict — is recorded as unknown and not required, together with an unresolved risk. Reporting it as verified would overstate the evidence; reporting it as a required failure would block changes the gate does not apply to. Model judgement is advisory. Review findings are recorded as unresolved risks on the terminal decision and as advisory (non-required) criteria, because an unverified opinion with veto power produces false failures. Security is no longer a model judgement at all: a bandit scan over the changed files, at medium severity and above, produces required evidence with an exit code behind it. A scanner can be wrong, but it is wrong reproducibly, and its finding cites a rule and a line. That scan is currently **disabled by default** (`SECURITY_SCAN_ENABLED=false`) because its coverage is narrow — Python only, changed files only, and blind to generic key-shaped literals, which the write-time governance secret scan catches instead. A disabled gate is absent rather than passed: no plan step, no evidence, no acceptance criterion, no unresolved risk.
 
 Gates are ordered by cost. Deterministic checks — syntax compilation of the changed Python artifacts, plus lint when the repository configures ruff — run in the same restricted executor as the tests and always precede model review, so a change that cannot compile never consumes a review or security call. Checks are scoped to the observed change set, so a repository's pre-existing violations cannot block an unrelated change, and any path that cannot be expressed as an unambiguous shell-free argument is reported as skipped rather than silently dropped.
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Static checker** — runs deterministic, model-free syntax and lint commands over the observed change set before any review.
 - **Tester** — creates or updates tests and selects focused commands.
 - **Reviewer** — evaluates the actual diff and verification evidence. Advisory.
-- **Security scan** — deterministic bandit run over the changed files, scoped and blocking. Not an agent.
+- **Security scan** — deterministic bandit run over the changed files, scoped and blocking. Not an agent, and off by default (see above).
 - **Verifier** — independently resolves every acceptance criterion to verified, failed, or unknown.
 
 Workers are capabilities, not mandatory personas. Simple tasks may use only Explorer, Implementer, and Verifier.
@@ -101,7 +101,7 @@ Deterministic evidence has priority over model judgment:
 3. focused tests;
 4. configured regression tests;
 5. lint and type checks;
-6. deterministic security scans;
+6. deterministic security scans, when enabled;
 7. LLM review of the observed changed files.
 
 LLM review can identify risks or request more evidence, but it cannot turn a failing deterministic check into a pass. Missing, malformed, timed-out, or non-zero container evidence blocks completion.

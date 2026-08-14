@@ -29,7 +29,7 @@ def _orchestrator(root: Path, retries: int = 0, **overrides: Any) -> Orchestrato
     orchestrator = Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     orchestrator.review_agent.run = AsyncMock(
@@ -478,7 +478,7 @@ async def test_a_spec_authored_test_does_not_block_verified_memory(
     )
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     orchestrator.review_agent.run = AsyncMock(

@@ -266,8 +266,11 @@ class Settings(BaseSettings):
     # ── Deterministic static checks (run before model review) ────────────────
     static_check_enabled: bool = True
     # Security is evidence, not an opinion: a scanner over the changed files
-    # replaces the model that used to give a verdict about them.
-    security_scan_enabled: bool = True
+    # replaces the model that used to give a verdict about them.  It is off by
+    # default because its coverage is narrow enough (bandit, Python only, changed
+    # files only) that its cost in stopped runs currently exceeds what it catches.
+    # When off the gate is *absent*, not silently passed: no step, no evidence.
+    security_scan_enabled: bool = False
     security_scan_blocking: bool = True
     static_check_lint_enabled: bool = True
     # Upper bound matches the run_command tool contract, so a configured value

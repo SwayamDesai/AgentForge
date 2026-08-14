@@ -370,7 +370,10 @@ _SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     re.compile(r"\bgsk_[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    # Segmented keys such as sk-live-… and sk-proj-… are the common shape, so the
+    # token must be allowed to contain separators rather than ending at the first.
+    re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_-]{18,}\b"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}\b"),
 ]
 _TRANSIENT_MARKERS = (
     "temporarily unavailable",

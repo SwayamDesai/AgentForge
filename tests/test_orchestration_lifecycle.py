@@ -93,7 +93,7 @@ def _passing_observation(command: str = "pytest -q") -> dict[str, Any]:
 def _install_typed_planner(orchestrator: Orchestrator) -> None:
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
 
@@ -159,8 +159,9 @@ async def test_lifecycle_orders_review_before_deterministic_test(
     # suite and is therefore recorded as skipped rather than silently passed.
     by_worker = {step["worker"]: step["status"] for step in output["plan"]}
     assert by_worker["spec"] == "skipped"
-    # Security is now a deterministic scan recorded by the checks step.
-    assert by_worker["security"] == "succeeded"
+    # The security scan is opt-in, so it is absent from the plan entirely rather
+    # than planned and then never executed.
+    assert "security" not in by_worker
     assert all(
         status == "succeeded"
         for worker, status in by_worker.items()
@@ -315,7 +316,8 @@ async def test_the_plan_is_deterministic_and_costs_no_inference() -> None:
     llm.generate = AsyncMock(side_effect=AssertionError("the planner must not infer"))
     planner = TaskPlanner(Settings(), llm)
 
-    raw_plan = await planner.plan(Task(title="Plan", description="Implement safely"))
+    task = Task(title="Plan", description="Implement safely")
+    raw_plan = await planner.plan(task)
     plan = [PlanStep.model_validate(item) for item in raw_plan]
 
     llm.generate.assert_not_awaited()
@@ -324,15 +326,30 @@ async def test_the_plan_is_deterministic_and_costs_no_inference() -> None:
         WorkerType.IMPLEMENTER,
         WorkerType.STATIC_CHECKER,
         WorkerType.REVIEWER,
-        WorkerType.SECURITY,
         WorkerType.VERIFIER,
     ]
     assert plan[0].depends_on == []
     assert plan[1].depends_on == [plan[0].step_id]
     assert plan[2].depends_on == [plan[1].step_id]
     assert plan[3].depends_on == [plan[2].step_id]
-    assert plan[4].depends_on == [plan[2].step_id]
-    assert set(plan[-1].depends_on) == {plan[3].step_id, plan[4].step_id}
+    assert plan[-1].depends_on == [plan[3].step_id]
+
+
+@pytest.mark.asyncio
+async def test_the_security_step_is_planned_only_when_the_scan_is_enabled() -> None:
+    """An unplanned gate is honest; a planned one that never runs is not."""
+    planner = TaskPlanner(Settings(security_scan_enabled=True), MagicMock())
+
+    raw_plan = await planner.plan(Task(title="Plan", description="Implement safely"))
+    plan = [PlanStep.model_validate(item) for item in raw_plan]
+    workers = [item.worker for item in plan]
+
+    assert workers.index(WorkerType.SECURITY) == len(workers) - 2
+    security = plan[-2]
+    # The scan runs in the checks step, so it depends on the code, and the
+    # verifier waits for both the review and the scan.
+    assert security.depends_on == [plan[1].step_id]
+    assert set(plan[-1].depends_on) == {plan[3].step_id, security.step_id}
 
 
 @pytest.mark.asyncio

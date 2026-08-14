@@ -73,7 +73,7 @@ async def test_oscillating_repair_is_blocked_before_the_retry_cap(
     orchestrator = _orchestrator(tmp_path, retries=3)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     contents = ["VALUE = 1\n", "VALUE = 2\n", "VALUE = 1\n", "VALUE = 3\n"]
@@ -141,7 +141,7 @@ async def test_progress_history_records_every_failing_hard_gate(
     orchestrator = _orchestrator(tmp_path, retries=1)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     attempts = 0
@@ -187,7 +187,7 @@ async def test_review_findings_never_trigger_repair(
     orchestrator = _orchestrator(tmp_path, retries=2)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     coding_calls = 0

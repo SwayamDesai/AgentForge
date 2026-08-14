@@ -114,7 +114,7 @@ async def test_repair_attempt_preserves_task_and_workspace_identity(
 
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda planned_task: [
-            step.model_dump(mode="json") for step in _default_plan(planned_task)
+            step.model_dump(mode="json") for step in _default_plan(planned_task, orchestrator.settings)
         ]
     )
     coding_attempt = 0

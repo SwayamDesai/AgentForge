@@ -116,7 +116,7 @@ async def test_exhausted_budget_blocks_the_run_instead_of_failing_it(
     orchestrator = _orchestrator(tmp_path, llm=llm, run_max_model_calls=1)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     orchestrator.coding_agent.run = AsyncMock()

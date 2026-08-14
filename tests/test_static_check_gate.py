@@ -18,12 +18,13 @@ from src.orchestrator.graph import (
 from src.orchestrator.planner import _default_plan
 
 
-def _orchestrator(root: Path, retries: int = 1) -> Orchestrator:
+def _orchestrator(root: Path, retries: int = 1, **overrides: Any) -> Orchestrator:
     settings = Settings(
         workspace_dir=root,
         memory_enabled=False,
         max_agent_retries=retries,
         spec_enabled=False,
+        **overrides,
     )
     return Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
 
@@ -73,7 +74,7 @@ async def test_failed_static_check_repairs_without_spending_a_review_call(
     orchestrator = _orchestrator(tmp_path, retries=1)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     events: list[str] = []
@@ -153,7 +154,7 @@ async def test_static_check_failure_text_reaches_the_repair_prompt(
     orchestrator = _orchestrator(tmp_path, retries=1)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     descriptions: list[str] = []
@@ -374,27 +375,53 @@ def test_the_security_scan_targets_only_the_changed_files(tmp_path: Path) -> Non
     """A repository's pre-existing findings must not block an unrelated change."""
     from src.orchestrator.graph import _security_scan_plan
 
-    commands = _security_scan_plan(["app/service.py"], Settings(workspace_dir=tmp_path))
-
-    assert commands == ["bandit -q -ll --skip B101 app/service.py"]
-    # B101 is skipped: `assert` in a test file is not a finding.
-    assert "--skip B101" in commands[0]
-
-
-def test_the_security_scan_can_report_without_blocking(tmp_path: Path) -> None:
-    from src.orchestrator.graph import _security_scan_plan
-
     commands = _security_scan_plan(
-        ["a.py"], Settings(workspace_dir=tmp_path, security_scan_blocking=False)
+        ["app/service.py"],
+        Settings(workspace_dir=tmp_path, security_scan_enabled=True),
     )
 
-    assert "--exit-zero" in commands[0]
+    assert all(command.endswith("app/service.py") for command in commands)
+    # Severity pass, then a dedicated pass for hardcoded credentials, which
+    # bandit scores as low severity but which matter most in generated code.
+    assert commands[0] == (
+        "bandit -q -ll -i --ignore-nosec --skip B101 app/service.py"
+    )
+    assert commands[1] == (
+        "bandit -q --ignore-nosec -t B105,B106,B107 app/service.py"
+    )
+
+
+def test_a_reported_but_unenforced_finding_is_unknown_not_passed(
+    tmp_path: Path,
+) -> None:
+    """Not blocking on a finding must not be recorded as a clean scan."""
+    from src.orchestrator.graph import _interpret_security_scan, _security_result
+
+    observation = _interpret_security_scan(
+        {
+            "commands": ["bandit -q -ll a.py"],
+            "success": False,
+            "exit_code": 1,
+            "stdout": "Issue: [B602] Severity: High",
+            "stderr": "",
+            "timed_out": False,
+        },
+        skip_reason=None,
+        checked=["a.py"],
+        skipped=[],
+        blocking=False,
+    )
+
+    assert observation["success"] is True
+    assert observation["reported_findings"] is True
+    # The gate lets the run continue, but the evidence does not claim it is clean.
+    assert _security_result(observation).value == "unknown"
 
 
 def test_no_python_change_needs_no_security_scan(tmp_path: Path) -> None:
     from src.orchestrator.graph import _security_scan_plan, _security_skip_reason
 
-    settings = Settings(workspace_dir=tmp_path)
+    settings = Settings(workspace_dir=tmp_path, security_scan_enabled=True)
     assert _security_scan_plan([], settings) == []
     assert _security_skip_reason([], [], settings) == "no_changed_python_artifacts"
     assert (
@@ -410,7 +437,9 @@ def test_the_security_command_satisfies_the_execution_policy() -> None:
     from src.tools.governance import command_policy_error
     from src.orchestrator.graph import _security_scan_plan
 
-    commands = _security_scan_plan(["src/app.py", "src/util.py"], Settings())
+    commands = _security_scan_plan(
+        ["src/app.py", "src/util.py"], Settings(security_scan_enabled=True)
+    )
 
     assert commands
     assert command_policy_error(commands[0]) is None
@@ -421,10 +450,10 @@ async def test_a_security_finding_blocks_completion_and_reaches_the_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Security is evidence now: a scanner exit code decides, not an opinion."""
-    orchestrator = _orchestrator(tmp_path, retries=0)
+    orchestrator = _orchestrator(tmp_path, retries=0, security_scan_enabled=True)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
 
@@ -467,10 +496,10 @@ async def test_a_security_finding_blocks_completion_and_reaches_the_repair(
 async def test_a_clean_scan_is_recorded_as_required_verified_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    orchestrator = _orchestrator(tmp_path, retries=0)
+    orchestrator = _orchestrator(tmp_path, retries=0, security_scan_enabled=True)
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
 
@@ -509,3 +538,61 @@ async def test_a_clean_scan_is_recorded_as_required_verified_evidence(
     )
     assert criterion["required"] is True
     assert criterion["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_scan_leaves_no_gate_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off means absent: no scan command, no evidence, no acceptance criterion.
+
+    The alternative — recording an UNKNOWN security verdict for every run —
+    would make a switched-off gate indistinguishable from one that ran and could
+    not decide, and would attach an unresolved risk to every completed run.
+    """
+    orchestrator = _orchestrator(tmp_path, retries=0)
+    assert orchestrator.settings.security_scan_enabled is False
+    orchestrator.planner.plan = AsyncMock(
+        side_effect=lambda task: [
+            step.model_dump(mode="json")
+            for step in _default_plan(task, orchestrator.settings)
+        ]
+    )
+    issued: list[str] = []
+
+    async def coding(task: Task, tools: Any = None, **kwargs: Any) -> dict[str, Any]:
+        await tools.execute(
+            "write_file", {"file_path": "solution.py", "content": "VALUE = 1\n"}
+        )
+        return {"summary": "done"}
+
+    async def checks(tools: Any, commands: list[str], timeout: int) -> dict[str, Any]:
+        issued.extend(commands)
+        return _static_result(commands=commands)
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    orchestrator.review_agent.run = AsyncMock(
+        return_value={"approved": True, "comments": [], "summary": "Approved"}
+    )
+    monkeypatch.setattr("src.orchestrator.graph._run_static_checks", checks)
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _passing_test(command)),
+    )
+
+    result = await orchestrator.run(Task(title="Clean", description="add a value"))
+
+    assert result["status"] == "completed"
+    output = result["final_output"]
+    assert not any("bandit" in command for command in issued)
+    assert not any(item["kind"] == "security" for item in output["evidence"])
+    assert not any(
+        "security scan" in item["description"]
+        for item in output["acceptance_criteria"]
+    )
+    assert not any(step["worker"] == "security" for step in output["plan"])
+    # And the absence is not laundered into a risk-free run report either way.
+    assert not any(
+        "security" in risk["description"].lower()
+        for risk in output["terminal_decision"]["unresolved_risks"]
+    )

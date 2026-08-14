@@ -261,7 +261,7 @@ class MemoryService:
             (
                 "Procedure: verified repository change\n"
                 "1. Implement a repository-scoped change.\n"
-                "2. Pass independent code and security review.\n"
+                "2. Pass deterministic checks and code review.\n"
                 f"3. Run `{test_command}` in the restricted Docker executor.\n"
                 "4. If a gate fails, repair the observed failure and repeat the gates."
             ),

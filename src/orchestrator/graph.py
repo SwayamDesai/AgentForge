@@ -587,7 +587,9 @@ class Orchestrator:
                 "acceptance_criteria": [
                     item.model_dump(mode="json")
                     for item in _lifecycle_criteria(
-                        task, spec_enabled=orch.settings.spec_enabled
+                        task,
+                        spec_enabled=orch.settings.spec_enabled,
+                        security_enabled=orch.settings.security_scan_enabled,
                     )
                 ],
                 "run_data": run.model_dump(mode="json"),
@@ -842,18 +844,32 @@ class Orchestrator:
             observation = await _run_static_checks(
                 verifier_tools, commands, orch.settings.static_check_timeout_seconds
             )
-            security_commands = _security_scan_plan(checked, orch.settings)
-            security_observation = await _run_static_checks(
-                verifier_tools,
-                security_commands,
-                orch.settings.static_check_timeout_seconds,
-            )
-            security_observation = {
-                **security_observation,
-                "skip_reason": _security_skip_reason(
-                    security_commands, checked, orch.settings
-                ),
-            }
+            # Disabled means absent: no scan, no evidence, no plan step.  A gate
+            # that is switched off must not leave an UNKNOWN artefact behind that
+            # reads like it was attempted and could not decide.
+            security_enabled = orch.settings.security_scan_enabled
+            security_commands: list[str] = []
+            security_observation: dict[str, Any] = {}
+            if security_enabled:
+                security_commands = _security_scan_plan(checked, orch.settings)
+                security_observation = await _run_static_checks(
+                    verifier_tools,
+                    security_commands,
+                    orch.settings.static_check_timeout_seconds,
+                )
+                security_observation = _interpret_security_scan(
+                    security_observation,
+                    skip_reason=_security_skip_reason(
+                        security_commands, checked, orch.settings
+                    ),
+                    checked=checked,
+                    skipped=skipped,
+                    blocking=orch.settings.security_scan_blocking,
+                )
+                if security_observation.get("infrastructure_error"):
+                    return _halt_update(
+                        state, str(security_observation["infrastructure_error"])
+                    )
             tool_observations = [
                 item.model_dump(mode="json")
                 for item in verifier_tools.observations[observation_start:]
@@ -883,26 +899,29 @@ class Orchestrator:
                     commands, checked, orch.settings
                 ),
             }
-            security_action = _action_record(
-                task,
-                state.get("plan", []),
-                WorkerType.SECURITY,
-                request={"agent": "security", "commands": security_commands},
-                success=security_observation["success"],
-                exit_code=security_observation.get("exit_code"),
-                stdout=security_observation.get("stdout", ""),
-                stderr=security_observation.get("stderr", ""),
-                duration_ms=security_observation.get("duration_ms", 0),
-                data={"backend": security_observation.get("backend")},
-            )
-            security_evidence = VerificationEvidence(
-                task_id=task.task_id,
-                kind=EvidenceKind.SECURITY,
-                subject=_static_check_subject(security_commands),
-                result=_static_check_result(security_observation),
-                action_id=security_action.action_id,
-                summary=_security_summary(security_observation, checked),
-            )
+            security_action = None
+            security_evidence = None
+            if security_enabled:
+                security_action = _action_record(
+                    task,
+                    state.get("plan", []),
+                    WorkerType.SECURITY,
+                    request={"agent": "security", "commands": security_commands},
+                    success=security_observation["success"],
+                    exit_code=security_observation.get("exit_code"),
+                    stdout=security_observation.get("stdout", ""),
+                    stderr=security_observation.get("stderr", ""),
+                    duration_ms=security_observation.get("duration_ms", 0),
+                    data={"backend": security_observation.get("backend")},
+                )
+                security_evidence = VerificationEvidence(
+                    task_id=task.task_id,
+                    kind=EvidenceKind.SECURITY,
+                    subject=_static_check_subject(security_commands),
+                    result=_security_result(security_observation),
+                    action_id=security_action.action_id,
+                    summary=_security_summary(security_observation, checked),
+                )
             action = _action_record(
                 task,
                 state.get("plan", []),
@@ -937,43 +956,42 @@ class Orchestrator:
             # here.  That also keeps the repair edge legal: repair re-enters
             # EXECUTING, which is only reachable from a verifying/reviewing run.
             run = _enter_status(run_from(state), RunStatus.VERIFYING)
+            statuses = {
+                WorkerType.STATIC_CHECKER: (
+                    PlanStepStatus.SUCCEEDED
+                    if observation["success"]
+                    else PlanStepStatus.FAILED
+                )
+            }
+            results: dict[str, Any] = {"static_checks": observation}
+            new_evidence = [evidence.model_dump(mode="json")]
+            new_actions = [action.model_dump(mode="json")]
+            if security_evidence is not None and security_action is not None:
+                statuses[WorkerType.SECURITY] = (
+                    PlanStepStatus.SUCCEEDED
+                    if security_observation["success"]
+                    else PlanStepStatus.FAILED
+                )
+                results["security"] = security_observation
+                new_evidence.append(security_evidence.model_dump(mode="json"))
+                new_actions.append(security_action.model_dump(mode="json"))
             update: dict[str, Any] = {
                 "run_data": run.model_dump(mode="json"),
                 "risk_tier": tier,
                 "risk_reasons": risk_reasons,
                 "review_skipped": review_skipped,
-                "plan": _set_plan_status(
-                    state.get("plan", []),
-                    {
-                        WorkerType.STATIC_CHECKER: (
-                            PlanStepStatus.SUCCEEDED
-                            if observation["success"]
-                            else PlanStepStatus.FAILED
-                        ),
-                        WorkerType.SECURITY: (
-                            PlanStepStatus.SUCCEEDED
-                            if security_observation["success"]
-                            else PlanStepStatus.FAILED
-                        ),
-                    },
-                ),
-                "agent_results": {
-                    "static_checks": observation,
-                    "security": security_observation,
-                },
+                "plan": _set_plan_status(state.get("plan", []), statuses),
+                "agent_results": results,
                 "verification_evidence": [
                     *state.get("verification_evidence", []),
-                    evidence.model_dump(mode="json"),
-                    security_evidence.model_dump(mode="json"),
+                    *new_evidence,
                 ],
-                "action_records": [
-                    *state.get("action_records", []),
-                    action.model_dump(mode="json"),
-                    security_action.model_dump(mode="json"),
-                ],
+                "action_records": [*state.get("action_records", []), *new_actions],
             }
             failed = observation if not observation["success"] else (
-                security_observation if not security_observation["success"] else None
+                security_observation
+                if security_enabled and not security_observation["success"]
+                else None
             )
             if failed is not None:
                 update["progress_history"] = _record_progress(
@@ -1300,12 +1318,13 @@ class Orchestrator:
             testing = results.get("testing", {})
             static_checks = results.get("static_checks", {})
             security = results.get("security", {})
-            # Hard gates only: deterministic checks, the security scan, and
-            # container-verified tests.
+            # Hard gates only: deterministic checks, container-verified tests,
+            # and the security scan when it is enabled.  A gate that never ran
+            # is absent from this test rather than treated as a silent failure.
             if (
                 testing.get("success") is not True
                 or static_checks.get("success") is not True
-                or security.get("success") is not True
+                or _gate_failed(security)
             ):
                 return _failure_update(state, "Completion evidence is incomplete")
             try:
@@ -1367,7 +1386,7 @@ class Orchestrator:
             results = state.get("agent_results", {})
             if (
                 results.get("static_checks", {}).get("success") is not True
-                or results.get("security", {}).get("success") is not True
+                or _gate_failed(results.get("security"))
             ):
                 return _repair_or_block(state, orch.settings.max_agent_retries)
             # A small, non-sensitive change skips advisory review: the gates that
@@ -1876,6 +1895,15 @@ def _spec_contract(state: OrchestratorState) -> str:
     return "\n".join(lines)
 
 
+def _gate_failed(outcome: dict[str, Any] | None) -> bool:
+    """True only when a gate ran and did not pass.
+
+    An absent gate is not a failure: a disabled scan records nothing, and reading
+    a missing result as ``success is not True`` would route every run to repair.
+    """
+    return bool(outcome) and outcome.get("success") is not True
+
+
 def _security_scan_plan(checked: list[str], settings: Settings) -> list[str]:
     """Build the deterministic security command for the changed files.
 
@@ -1885,15 +1913,67 @@ def _security_scan_plan(checked: list[str], settings: Settings) -> list[str]:
     """
     if not settings.security_scan_enabled or not checked:
         return []
-    arguments = ["bandit", "-q", "-ll", "--skip", "B101"]
-    if not settings.security_scan_blocking:
-        # Report findings without failing the gate.
-        arguments.append("--exit-zero")
-    command = shlex.join([*arguments, *checked])
-    if command_policy_error(command):
-        logger.warning("security_scan_command_rejected", command=command[:80])
-        return []
-    return [command]
+    # --ignore-nosec: the scanned files are written by the agent this gate
+    # constrains, so an inline "# nosec" would let it silence its own finding.
+    # -i raises the confidence floor, which removes most false stops.
+    severity = shlex.join(
+        ["bandit", "-q", "-ll", "-i", "--ignore-nosec", "--skip", "B101", *checked]
+    )
+    # Hardcoded credentials are LOW severity in bandit's model but were the
+    # first thing the deleted reviewer looked for, so they get their own pass.
+    secrets = shlex.join(
+        ["bandit", "-q", "--ignore-nosec", "-t", "B105,B106,B107", *checked]
+    )
+    commands = [severity, secrets]
+    for command in commands:
+        if command_policy_error(command):
+            logger.warning("security_scan_command_rejected", command=command[:80])
+            return []
+    return commands
+
+
+# bandit exits 0 for a clean scan and 1 when it reports a finding.  Anything else
+# is the scanner failing to run, which must never be reported as a vulnerability.
+_BANDIT_FINDING_EXIT_CODES = {0, 1}
+
+
+def _interpret_security_scan(
+    observation: dict[str, Any],
+    *,
+    skip_reason: str | None,
+    checked: list[str],
+    skipped: list[str],
+    blocking: bool,
+) -> dict[str, Any]:
+    """Turn a scanner run into evidence, distinguishing a finding from a fault."""
+    result = {
+        **observation,
+        "skip_reason": skip_reason,
+        "checked_paths": checked,
+        "skipped_paths": skipped,
+        "infrastructure_error": None,
+    }
+    exit_code = observation.get("exit_code")
+    if skip_reason or not observation.get("commands"):
+        return result
+    if observation.get("timed_out"):
+        result["infrastructure_error"] = "The security scan timed out"
+        return result
+    if exit_code not in _BANDIT_FINDING_EXIT_CODES:
+        # Usage error, missing binary, stale executor image: blaming the code
+        # would send the implementer chasing a vulnerability that is not there.
+        detail = (observation.get("stderr") or observation.get("error") or "").strip()
+        result["infrastructure_error"] = (
+            f"The security scanner could not run (exit {exit_code}): "
+            f"{detail[:300] or 'no diagnostic output'}"
+        )
+        return result
+    if exit_code == 1 and not blocking:
+        # Reported, not enforced.  Evidence must say findings exist rather than
+        # claiming a clean scan just because the gate was told not to fail.
+        result["success"] = True
+        result["reported_findings"] = True
+    return result
 
 
 def _security_skip_reason(
@@ -1913,25 +1993,30 @@ def _security_summary(observation: dict[str, Any], checked: list[str]) -> str:
         reason = observation.get("skip_reason")
         if reason:
             return f"No security scan ran: {reason}"
-        return f"Security scan found no medium or high finding in {len(checked)} files"
+        if observation.get("reported_findings"):
+            return (
+                "Security scan reported findings; the gate is configured not to "
+                "block on them"
+            )
+        skipped = observation.get("skipped_paths") or []
+        scanned = f"Security scan found no finding in {len(checked)} files"
+        if skipped:
+            return f"{scanned}; {len(skipped)} changed files were not scanned"
+        return scanned
     return str(
         observation.get("error")
         or f"{observation.get('failed_command')} exited {observation.get('exit_code')}"
     )
 
 
-def _static_check_plan(
-    changed_files: list[dict[str, Any]], task_dir: Path, settings: Settings
-) -> tuple[list[str], list[str], list[str]]:
-    """Build deterministic check commands for the observed change set.
+def _changed_python_paths(
+    changed_files: list[dict[str, Any]], settings: Settings
+) -> tuple[list[str], list[str]]:
+    """Return the changed Python files a container command may name.
 
-    Only files the agent actually changed are checked, so a repository's
-    pre-existing violations never block an unrelated change.  Paths that cannot
-    be expressed unambiguously in a shell-free command are reported as skipped
-    rather than silently dropped.
+    Shared by both deterministic gates so disabling one cannot silently disable
+    the other, and so both report the same skipped paths.
     """
-    if not settings.static_check_enabled:
-        return [], [], []
     candidates = [
         str(change.get("path", ""))
         for change in changed_files
@@ -1947,6 +2032,22 @@ def _static_check_plan(
             skipped.append(path)
         else:
             checked.append(path)
+    return checked, skipped
+
+
+def _static_check_plan(
+    changed_files: list[dict[str, Any]], task_dir: Path, settings: Settings
+) -> tuple[list[str], list[str], list[str]]:
+    """Build deterministic check commands for the observed change set.
+
+    Only files the agent actually changed are checked, so a repository's
+    pre-existing violations never block an unrelated change.  Paths that cannot
+    be expressed unambiguously in a shell-free command are reported as skipped
+    rather than silently dropped.
+    """
+    checked, skipped = _changed_python_paths(changed_files, settings)
+    if not settings.static_check_enabled:
+        return [], checked, skipped
     if not checked:
         return [], checked, skipped
     commands = [shlex.join(["python", "-m", "compileall", "-q", *checked])]
@@ -2059,6 +2160,13 @@ def _static_check_skip_reason(
     if not checked:
         return "no_changed_python_artifacts"
     return "no_allowed_command"
+
+
+def _security_result(observation: dict[str, Any]) -> EvidenceResult:
+    """A reported-but-unenforced finding is unknown, never passed."""
+    if observation.get("reported_findings") or observation.get("skipped_paths"):
+        return EvidenceResult.UNKNOWN
+    return _static_check_result(observation)
 
 
 def _static_check_result(observation: dict[str, Any]) -> EvidenceResult:
@@ -2242,7 +2350,8 @@ def _collect_feedback(state: OrchestratorState) -> str:
         lines.append(
             "Security scan failed: "
             f"{security.get('failed_command')} (exit={security.get('exit_code')})\n"
-            f"{security.get('stdout', '')[-2_000:]}"
+            f"{security.get('stdout', '')[-2_000:]}\n"
+            f"{security.get('stderr', '')[-1_000:]}"
         )
     static_checks = results.get("static_checks", {})
     if static_checks and static_checks.get("success") is not True:
@@ -2276,7 +2385,6 @@ def _completion_records(
     # Fail closed if the deterministic gates have no recorded successful action.
     _latest_action(actions, "command", state["agent_results"]["testing"]["command"])
     _latest_action(actions, "agent", "checks")
-    _latest_action(actions, "agent", "security")
     acceptance = [
         AcceptanceCriterion.model_validate(item)
         for item in state["acceptance_criteria"]
@@ -2288,6 +2396,10 @@ def _completion_records(
         # recorded successful action.
         _latest_action(actions, "agent", "spec")
         by_name["spec"] = _passed_evidence_of_kind(state, EvidenceKind.SPEC)
+    if _criterion_id(task.task_id, "security") in acceptance_ids:
+        # Same fail-closed rule: contracted means an action must exist for it.
+        _latest_action(actions, "agent", "security")
+        by_name["security"] = _passed_evidence_of_kind(state, EvidenceKind.SECURITY)
     by_name |= {
         "artifact": VerificationEvidence(
             task_id=task.task_id,
@@ -2311,7 +2423,6 @@ def _completion_records(
             failed_summary="Code review raised findings; recorded as unresolved risk",
             absent_summary=_advisory_absent_summary(state, "Code review"),
         ),
-        "security": _passed_evidence_of_kind(state, EvidenceKind.SECURITY),
         "test": _passed_evidence_of_kind(state, EvidenceKind.TEST),
     }
     artifacts = [
@@ -2448,14 +2559,39 @@ def _advisory_risks(results: dict[str, Any]) -> list[UnresolvedRisk]:
     cleaner than it is.
     """
     risks: list[UnresolvedRisk] = []
-    skip_reason = results.get("static_checks", {}).get("skip_reason")
-    if skip_reason:
-        risks.append(
-            UnresolvedRisk(
-                description=f"No deterministic static check ran: {skip_reason}",
-                blocking=False,
+    for gate, label in (
+        ("static_checks", "deterministic static check"),
+        ("security", "security scan"),
+    ):
+        outcome = results.get(gate, {})
+        skip_reason = outcome.get("skip_reason")
+        if skip_reason:
+            risks.append(
+                UnresolvedRisk(
+                    description=f"No {label} ran: {skip_reason}", blocking=False
+                )
             )
-        )
+        if outcome.get("reported_findings"):
+            risks.append(
+                UnresolvedRisk(
+                    description=(
+                        "The security scan reported findings and is configured "
+                        "not to block"
+                    ),
+                    blocking=False,
+                )
+            )
+        unscanned = outcome.get("skipped_paths") or []
+        if unscanned and gate == "security":
+            risks.append(
+                UnresolvedRisk(
+                    description=(
+                        f"{len(unscanned)} changed files were not security "
+                        f"scanned: {', '.join(sorted(unscanned)[:5])}"
+                    ),
+                    blocking=False,
+                )
+            )
     review = results.get("review", {})
     if review.get("approved") is not True:
         for comment in review.get("comments", [])[:10]:
@@ -2537,13 +2673,19 @@ def _criterion_id(task_id: UUID, name: str) -> UUID:
 
 
 def _lifecycle_criteria(
-    task: Task, *, spec_enabled: bool = True
+    task: Task, *, spec_enabled: bool = True, security_enabled: bool = True
 ) -> list[AcceptanceCriterion]:
     """Build the criteria this run will be held to.
 
-    The specification gate is optional configuration, so it is absent from the
-    contract when disabled rather than present and vacuously satisfied.
+    The specification and security gates are optional configuration, so they are
+    absent from the contract when disabled rather than present and vacuously
+    satisfied.
     """
+    disabled = {
+        name
+        for name, enabled in (("spec", spec_enabled), ("security", security_enabled))
+        if not enabled
+    }
     return [
         AcceptanceCriterion(
             criterion_id=_criterion_id(task.task_id, name),
@@ -2552,7 +2694,7 @@ def _lifecycle_criteria(
             required=required,
         )
         for name, description, method, required in _CRITERION_DEFINITIONS
-        if spec_enabled or name != "spec"
+        if name not in disabled
     ]
 
 

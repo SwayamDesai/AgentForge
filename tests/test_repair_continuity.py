@@ -33,7 +33,7 @@ def _orchestrator(root: Path, retries: int = 1) -> Orchestrator:
     orchestrator = Orchestrator(settings, MagicMock(), MagicMock(), MagicMock())
     orchestrator.planner.plan = AsyncMock(
         side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
+            step.model_dump(mode="json") for step in _default_plan(task, orchestrator.settings)
         ]
     )
     orchestrator.review_agent.run = AsyncMock(
