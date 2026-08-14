@@ -43,11 +43,11 @@ class OrchestratorState(TypedDict, total=False):
     coding_failed: str
     coding_conversation: list[dict[str, Any]]
     coding_feedback: str
-    # Structural blast-radius classification plus the human-gate outcome.
+    # Structural blast-radius classification, recorded for reporting and for
+    # the optional review skip.
     risk_tier: str
     review_skipped: bool
     risk_reasons: list[str]
-    human_gate: dict[str, Any]
     artifact_digest: Optional[str]
     retry_counts: dict[str, int]
     # One entry per failed gate: {"gate", "attempt", "digest", "signature"}.

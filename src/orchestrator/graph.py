@@ -28,7 +28,6 @@ from langgraph.graph import END, START, StateGraph
 from src.agents.coding import CodingAgent
 from src.agents.review import ReviewAgent
 from src.agents.spec import SpecAgent
-from src.agents.security import SecurityAgent
 from src.core.config import Settings
 from src.core.llm import LLMProvider
 from src.core.model_routing import TokenUsageSnapshot
@@ -67,7 +66,6 @@ from src.tools.governance import (
     ToolProfile,
     command_policy_error,
 )
-from src.approvals.models import ApprovalStatus
 from src.approvals.service import ApprovalService
 
 logger = structlog.get_logger(__name__)
@@ -76,7 +74,6 @@ _ROUTE_REPAIR = "repair"
 _ROUTE_BLOCKED = "blocked"
 _ROUTE_SPEC = "spec"
 _ROUTE_CHECKS = "checks"
-_ROUTE_RISK_GATE = "risk_gate"
 _ROUTE_REVIEW = "review"
 _ROUTE_TEST = "test"
 _ROUTE_FINALIZE = "finalize"
@@ -136,9 +133,6 @@ class Orchestrator:
             llm_provider, tools, rag_retriever, max_tool_iterations=coding_iterations
         )
         self.review_agent = ReviewAgent(
-            llm_provider, tools, rag_retriever, max_tool_iterations=iterations
-        )
-        self.security_agent = SecurityAgent(
             llm_provider, tools, rag_retriever, max_tool_iterations=iterations
         )
         self._proxies: dict[str, TaskToolScope] = {}
@@ -445,9 +439,9 @@ class Orchestrator:
         of the real verification outcome.
         """
         attempts = self.settings.max_agent_retries + 1
-        # Per attempt: compile check, optional lint check, one test command.  Plus
-        # the specification gate's two observations (failing before, passing after).
-        needed = attempts * 3 + 2
+        # Per attempt: compile check, optional lint check, security scan and one
+        # test command.  Plus the specification gate's two observations.
+        needed = attempts * 4 + 2
         return max(self.settings.tool_max_commands_per_agent, needed)
 
     def _budget_error(self, run: TaskRun, task_key: str) -> str | None:
@@ -848,6 +842,18 @@ class Orchestrator:
             observation = await _run_static_checks(
                 verifier_tools, commands, orch.settings.static_check_timeout_seconds
             )
+            security_commands = _security_scan_plan(checked, orch.settings)
+            security_observation = await _run_static_checks(
+                verifier_tools,
+                security_commands,
+                orch.settings.static_check_timeout_seconds,
+            )
+            security_observation = {
+                **security_observation,
+                "skip_reason": _security_skip_reason(
+                    security_commands, checked, orch.settings
+                ),
+            }
             tool_observations = [
                 item.model_dump(mode="json")
                 for item in verifier_tools.observations[observation_start:]
@@ -877,6 +883,26 @@ class Orchestrator:
                     commands, checked, orch.settings
                 ),
             }
+            security_action = _action_record(
+                task,
+                state.get("plan", []),
+                WorkerType.SECURITY,
+                request={"agent": "security", "commands": security_commands},
+                success=security_observation["success"],
+                exit_code=security_observation.get("exit_code"),
+                stdout=security_observation.get("stdout", ""),
+                stderr=security_observation.get("stderr", ""),
+                duration_ms=security_observation.get("duration_ms", 0),
+                data={"backend": security_observation.get("backend")},
+            )
+            security_evidence = VerificationEvidence(
+                task_id=task.task_id,
+                kind=EvidenceKind.SECURITY,
+                subject=_static_check_subject(security_commands),
+                result=_static_check_result(security_observation),
+                action_id=security_action.action_id,
+                summary=_security_summary(security_observation, checked),
+            )
             action = _action_record(
                 task,
                 state.get("plan", []),
@@ -923,25 +949,38 @@ class Orchestrator:
                             PlanStepStatus.SUCCEEDED
                             if observation["success"]
                             else PlanStepStatus.FAILED
-                        )
+                        ),
+                        WorkerType.SECURITY: (
+                            PlanStepStatus.SUCCEEDED
+                            if security_observation["success"]
+                            else PlanStepStatus.FAILED
+                        ),
                     },
                 ),
-                "agent_results": {"static_checks": observation},
+                "agent_results": {
+                    "static_checks": observation,
+                    "security": security_observation,
+                },
                 "verification_evidence": [
                     *state.get("verification_evidence", []),
                     evidence.model_dump(mode="json"),
+                    security_evidence.model_dump(mode="json"),
                 ],
                 "action_records": [
                     *state.get("action_records", []),
                     action.model_dump(mode="json"),
+                    security_action.model_dump(mode="json"),
                 ],
             }
-            if not observation["success"]:
+            failed = observation if not observation["success"] else (
+                security_observation if not security_observation["success"] else None
+            )
+            if failed is not None:
                 update["progress_history"] = _record_progress(
                     state,
                     gate="checks",
                     digest=before_digest,
-                    signature=_static_check_signature(observation),
+                    signature=_static_check_signature(failed),
                 )
             return update
 
@@ -974,10 +1013,7 @@ class Orchestrator:
             review_task = task.model_copy(
                 update={"description": f"{task.description}\n\n{code_context}"}
             )
-            review_result, security_result = await asyncio.gather(
-                _safe_run(orch.review_agent, review_task, "review"),
-                _safe_run(orch.security_agent, review_task, "security"),
-            )
+            review_result = await _safe_run(orch.review_agent, review_task, "review")
             reviewed_changes = _changed_files(
                 state["baseline_snapshot"], _workspace_snapshot(task_dir_for(task))
             )
@@ -996,14 +1032,6 @@ class Orchestrator:
                     "context_tool_observations": context_tool_observations,
                 },
             )
-            security_action = _action_record(
-                task,
-                state.get("plan", []),
-                WorkerType.SECURITY,
-                request={"agent": "security", "artifact_digest": state["artifact_digest"]},
-                success=not security_result.get("error"),
-                data={"result": security_result},
-            )
             run = run_from(state).transition_to(RunStatus.REVIEWING)
             plan = _set_plan_status(
                 state.get("plan", []),
@@ -1012,33 +1040,22 @@ class Orchestrator:
                         PlanStepStatus.SUCCEEDED
                         if review_result.get("approved") is True
                         else PlanStepStatus.FAILED
-                    ),
-                    WorkerType.SECURITY: (
-                        PlanStepStatus.SUCCEEDED
-                        if security_result.get("passed") is True
-                        else PlanStepStatus.FAILED
-                    ),
+                    )
                 },
             )
-            results = {"review": review_result, "security": security_result}
-            update: dict[str, Any] = {
+            # Review is advisory: findings are carried as risks, never a veto.
+            # Security is no longer a model opinion — a deterministic scanner
+            # produces that evidence in the checks step.
+            return {
                 "run_data": run.model_dump(mode="json"),
                 "plan": plan,
                 "action_records": [
                     *state.get("action_records", []),
                     review_action.model_dump(mode="json"),
-                    security_action.model_dump(mode="json"),
                 ],
                 "status": TaskStatus.REVIEWING.value,
-                "agent_results": results,
+                "agent_results": {"review": review_result},
             }
-            # Review is advisory, so its findings are carried as risks rather
-            # than routed to repair.  A blocking security finding is the one
-            # model judgement that still stops the run.
-            blocking = _security_blocking_reason(results)
-            if blocking:
-                return {**update, **_halt_update(state, blocking)}
-            return update
 
         async def test(state: OrchestratorState) -> dict[str, Any]:
             task = task_from(state)
@@ -1248,63 +1265,6 @@ class Orchestrator:
                 "error": None,
             }
 
-        async def risk_gate(state: OrchestratorState) -> dict[str, Any]:
-            """Require a person for a change whose blast radius warrants one.
-
-            Deterministic evidence says the change works; it cannot say the
-            change is wise to apply to security-relevant paths.  The existing
-            signed, expiring, one-use approval machinery is reused so the gate
-            has the same audit properties as a destructive tool call.
-            """
-            task = task_from(state)
-            halt = gate_error(state, task)
-            if halt:
-                return halt
-            tier = state.get("risk_tier") or _RISK_NORMAL
-            if not (
-                orch.settings.risk_tiering_enabled
-                and orch.settings.human_gate_enabled
-                and tier == _RISK_RISKY
-            ):
-                return {"human_gate": {"required": False, "risk_tier": tier}}
-            if orch.approvals is None or not orch.approvals.enabled:
-                return {
-                    **_halt_update(
-                        state,
-                        "A risky change requires human approval, but the approval "
-                        "service is unavailable",
-                    ),
-                    "human_gate": {
-                        "required": True,
-                        "risk_tier": tier,
-                        "reasons": state.get("risk_reasons", []),
-                        "decision": "unavailable",
-                    },
-                }
-            summary = _risk_gate_summary(state)
-            request = await orch.approvals.request(
-                task.task_id, "supervisor", "finalize_risky_change", summary
-            )
-            decision = await orch.approvals.await_decision(request)
-            record = {
-                "required": True,
-                "risk_tier": tier,
-                "request_id": str(request.request_id),
-                "decision": decision.value,
-                "reasons": state.get("risk_reasons", []),
-            }
-            if decision != ApprovalStatus.CONSUMED:
-                return {
-                    **_halt_update(
-                        state,
-                        f"Human approval for a risky change was {decision.value}",
-                    ),
-                    "human_gate": record,
-                }
-            decided = await orch.approvals.store.get(request.request_id)
-            record["decided_by"] = decided.decided_by if decided else None
-            return {"human_gate": record}
-
         async def blocked(state: OrchestratorState) -> dict[str, Any]:
             run = run_from(state)
             if run.status == RunStatus.FAILED:
@@ -1339,10 +1299,13 @@ class Orchestrator:
             results = state.get("agent_results", {})
             testing = results.get("testing", {})
             static_checks = results.get("static_checks", {})
-            # Hard gates only: deterministic checks and container-verified tests.
+            security = results.get("security", {})
+            # Hard gates only: deterministic checks, the security scan, and
+            # container-verified tests.
             if (
                 testing.get("success") is not True
                 or static_checks.get("success") is not True
+                or security.get("success") is not True
             ):
                 return _failure_update(state, "Completion evidence is incomplete")
             try:
@@ -1401,9 +1364,11 @@ class Orchestrator:
         def after_checks(state: OrchestratorState) -> str:
             if _state_halted(state):
                 return _ROUTE_BLOCKED
-            if state.get("agent_results", {}).get("static_checks", {}).get(
-                "success"
-            ) is not True:
+            results = state.get("agent_results", {})
+            if (
+                results.get("static_checks", {}).get("success") is not True
+                or results.get("security", {}).get("success") is not True
+            ):
                 return _repair_or_block(state, orch.settings.max_agent_retries)
             # A small, non-sensitive change skips advisory review: the gates that
             # decide completion are deterministic either way.  The decision was
@@ -1421,11 +1386,8 @@ class Orchestrator:
             if _state_halted(state):
                 return _ROUTE_BLOCKED
             if state.get("agent_results", {}).get("testing", {}).get("success") is True:
-                return _ROUTE_RISK_GATE
+                return _ROUTE_FINALIZE
             return _repair_or_block(state, orch.settings.max_agent_retries)
-
-        def after_risk_gate(state: OrchestratorState) -> str:
-            return _ROUTE_BLOCKED if _state_halted(state) else _ROUTE_FINALIZE
 
         builder: StateGraph = StateGraph(OrchestratorState)
         builder.add_node("planning", planning)
@@ -1435,7 +1397,6 @@ class Orchestrator:
         builder.add_node("review", review)
         builder.add_node("test", test)
         builder.add_node("repair", repair)
-        builder.add_node("risk_gate", risk_gate)
         builder.add_node("finalize", finalize)
         builder.add_node("blocked", blocked)
         builder.add_edge(START, "planning")
@@ -1480,15 +1441,10 @@ class Orchestrator:
             "test",
             after_test,
             {
-                _ROUTE_RISK_GATE: "risk_gate",
+                _ROUTE_FINALIZE: "finalize",
                 _ROUTE_REPAIR: "repair",
                 _ROUTE_BLOCKED: "blocked",
             },
-        )
-        builder.add_conditional_edges(
-            "risk_gate",
-            after_risk_gate,
-            {_ROUTE_FINALIZE: "finalize", _ROUTE_BLOCKED: "blocked"},
         )
         builder.add_edge("repair", "coding")
         builder.add_edge("finalize", END)
@@ -1750,23 +1706,6 @@ def _risk_reasons(
     return reasons
 
 
-def _risk_gate_summary(state: OrchestratorState) -> dict[str, Any]:
-    """Describe the change for the operator without leaking file contents."""
-    changed = state.get("changed_files", [])
-    return {
-        "risk_tier": state.get("risk_tier") or _RISK_NORMAL,
-        "artifact_digest": state.get("artifact_digest") or "",
-        # Scalars only: the approval store summarises non-scalars as their type
-        # name and truncates long strings, so the count is authoritative and the
-        # reasons are pre-joined to survive.
-        "changed_files": ", ".join(
-            sorted(str(item.get("path", "")) for item in changed)
-        )[:200],
-        "changed_file_count": len(changed),
-        "reasons": "; ".join(state.get("risk_reasons", []))[:200],
-        "acceptance_test": state.get("spec", {}).get("test_command") or "",
-    }
-
 def _spec_authoring_error(
     result: dict[str, Any], authored: list[dict[str, Any]]
 ) -> str | None:
@@ -1935,6 +1874,50 @@ def _spec_contract(state: OrchestratorState) -> str:
         f"- command: {spec_state['test_command']}",
     ]
     return "\n".join(lines)
+
+
+def _security_scan_plan(checked: list[str], settings: Settings) -> list[str]:
+    """Build the deterministic security command for the changed files.
+
+    Scoped to what the change touched, so a repository's pre-existing findings
+    cannot block an unrelated change.  Only medium severity and above, and B101
+    is skipped because ``assert`` in tests is not a finding.
+    """
+    if not settings.security_scan_enabled or not checked:
+        return []
+    arguments = ["bandit", "-q", "-ll", "--skip", "B101"]
+    if not settings.security_scan_blocking:
+        # Report findings without failing the gate.
+        arguments.append("--exit-zero")
+    command = shlex.join([*arguments, *checked])
+    if command_policy_error(command):
+        logger.warning("security_scan_command_rejected", command=command[:80])
+        return []
+    return [command]
+
+
+def _security_skip_reason(
+    commands: list[str], checked: list[str], settings: Settings
+) -> str | None:
+    if commands:
+        return None
+    if not settings.security_scan_enabled:
+        return "disabled_by_configuration"
+    if not checked:
+        return "no_changed_python_artifacts"
+    return "no_allowed_command"
+
+
+def _security_summary(observation: dict[str, Any], checked: list[str]) -> str:
+    if observation["success"]:
+        reason = observation.get("skip_reason")
+        if reason:
+            return f"No security scan ran: {reason}"
+        return f"Security scan found no medium or high finding in {len(checked)} files"
+    return str(
+        observation.get("error")
+        or f"{observation.get('failed_command')} exited {observation.get('exit_code')}"
+    )
 
 
 def _static_check_plan(
@@ -2175,7 +2158,11 @@ def _blocked_reason(state: OrchestratorState) -> str:
     if state.get("coding_failed"):
         return str(state["coding_failed"])
     results = state.get("agent_results", {})
-    for gate, label in (("testing", "Verification"), ("static_checks", "Static check")):
+    for gate, label in (
+        ("testing", "Verification"),
+        ("static_checks", "Static check"),
+        ("security", "Security scan"),
+    ):
         outcome = results.get(gate, {})
         if outcome and outcome.get("success") is not True:
             detail = outcome.get("error") or f"exit {outcome.get('exit_code')}"
@@ -2250,6 +2237,13 @@ def _collect_feedback(state: OrchestratorState) -> str:
             f"{coding_failure}. You must actually call write_file with the full "
             "file content; describing the change is not a change."
         )
+    security = results.get("security", {})
+    if security and security.get("success") is not True:
+        lines.append(
+            "Security scan failed: "
+            f"{security.get('failed_command')} (exit={security.get('exit_code')})\n"
+            f"{security.get('stdout', '')[-2_000:]}"
+        )
     static_checks = results.get("static_checks", {})
     if static_checks and static_checks.get("success") is not True:
         lines.append(
@@ -2263,10 +2257,6 @@ def _collect_feedback(state: OrchestratorState) -> str:
     for comment in review.get("comments", [])[:10]:
         if comment.get("severity", "").upper() in {"BLOCKER", "MAJOR"}:
             lines.append(f"Review: {comment.get('comment') or comment.get('message', '')}")
-    security = results.get("security", {})
-    for finding in security.get("findings", [])[:10]:
-        if finding.get("severity", "").upper() in {"BLOCKER", "MAJOR"}:
-            lines.append(f"Security: {finding.get('description', '')}")
     testing = results.get("testing", {})
     if testing and testing.get("success") is not True:
         lines.append(
@@ -2283,10 +2273,10 @@ def _completion_records(
     actions = [ActionRecord.model_validate(item) for item in state["action_records"]]
     digest = state.get("artifact_digest")
     review_action = _optional_action(actions, "agent", "review", digest=digest)
-    security_action = _optional_action(actions, "agent", "security", digest=digest)
     # Fail closed if the deterministic gates have no recorded successful action.
     _latest_action(actions, "command", state["agent_results"]["testing"]["command"])
     _latest_action(actions, "agent", "checks")
+    _latest_action(actions, "agent", "security")
     acceptance = [
         AcceptanceCriterion.model_validate(item)
         for item in state["acceptance_criteria"]
@@ -2321,16 +2311,7 @@ def _completion_records(
             failed_summary="Code review raised findings; recorded as unresolved risk",
             absent_summary=_advisory_absent_summary(state, "Code review"),
         ),
-        "security": _advisory_evidence(
-            task,
-            EvidenceKind.SECURITY,
-            "security-review",
-            security_action,
-            passed=state["agent_results"].get("security", {}).get("passed") is True,
-            passed_summary="Security review passed",
-            failed_summary="Security review raised non-blocking findings",
-            absent_summary=_advisory_absent_summary(state, "Security review"),
-        ),
+        "security": _passed_evidence_of_kind(state, EvidenceKind.SECURITY),
         "test": _passed_evidence_of_kind(state, EvidenceKind.TEST),
     }
     artifacts = [
@@ -2493,40 +2474,7 @@ def _advisory_risks(results: dict[str, Any]) -> list[UnresolvedRisk]:
                 blocking=False,
             )
         )
-    security = results.get("security", {})
-    if security.get("error"):
-        risks.append(
-            UnresolvedRisk(
-                description=f"Security review did not complete: {security['error']}",
-                blocking=False,
-            )
-        )
-    if security.get("passed") is not True:
-        for finding in security.get("findings", [])[:10]:
-            if str(finding.get("severity", "")).upper() == "MAJOR":
-                text = str(finding.get("description", "")).strip()
-                if text:
-                    risks.append(
-                        UnresolvedRisk(description=f"Security: {text}", blocking=False)
-                    )
     return risks
-
-
-def _security_blocking_reason(results: dict[str, Any]) -> str | None:
-    """Return a reason when security raised a finding that must stop the run.
-
-    Review is advisory, but an explicit BLOCKER-severity security finding is
-    treated as fail-closed: the cost of shipping a real vulnerability outweighs
-    the cost of a false stop, and the operator sees the finding either way.
-    """
-    security = results.get("security", {})
-    if security.get("error"):
-        return f"Security review did not complete: {security['error']}"
-    for finding in security.get("findings", []):
-        if str(finding.get("severity", "")).upper() == "BLOCKER":
-            description = str(finding.get("description", "")).strip()
-            return f"Blocking security finding: {description or 'unspecified'}"
-    return None
 
 
 def _passed_evidence_of_kind(
@@ -2571,9 +2519,9 @@ _CRITERION_DEFINITIONS: tuple[tuple[str, str, VerificationMethod, bool], ...] = 
     ),
     (
         "security",
-        "The complete delivered change set was security reviewed with no blocking finding",
-        VerificationMethod.REVIEW,
-        False,
+        "The changed Python artifacts pass a deterministic security scan",
+        VerificationMethod.COMMAND,
+        True,
     ),
     (
         "test",
@@ -2735,7 +2683,6 @@ def _assemble_output(
         "spec": state.get("spec", {}),
         "risk_tier": state.get("risk_tier"),
         "risk_reasons": state.get("risk_reasons", []),
-        "human_gate": state.get("human_gate", {}),
         "coding": results.get("coding"),
         "static_checks": results.get("static_checks"),
         "review": results.get("review"),

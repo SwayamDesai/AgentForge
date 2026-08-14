@@ -7,6 +7,7 @@ RUN apt-get update \
         pytest==8.4.1 \
         pytest-asyncio==1.1.0 \
         coverage==7.9.2 \
-        ruff==0.12.3
+        ruff==0.12.3 \
+        bandit==1.8.6
 
 WORKDIR /workspace

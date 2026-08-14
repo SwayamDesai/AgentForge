@@ -92,9 +92,6 @@ async def test_oscillating_repair_is_blocked_before_the_retry_cap(
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     monkeypatch.setattr(
         "src.orchestrator.graph._run_static_checks",
         AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
@@ -162,9 +159,6 @@ async def test_progress_history_records_every_failing_hard_gate(
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     monkeypatch.setattr(
         "src.orchestrator.graph._run_static_checks",
         AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
@@ -214,9 +208,6 @@ async def test_review_findings_never_trigger_repair(
             "summary": "Rejected",
         }
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     monkeypatch.setattr(
         "src.orchestrator.graph._run_static_checks",
         AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
@@ -257,49 +248,3 @@ async def test_review_findings_never_trigger_repair(
     assert review_criterion["required"] is False
     assert review_criterion["status"] == "failed"
     assert criteria["test"]["status"] == "verified"
-
-
-@pytest.mark.asyncio
-async def test_blocking_security_finding_still_stops_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Security is the one model judgement that stays fail-closed."""
-    orchestrator = _orchestrator(tmp_path, retries=0)
-    orchestrator.planner.plan = AsyncMock(
-        side_effect=lambda task: [
-            step.model_dump(mode="json") for step in _default_plan(task)
-        ]
-    )
-
-    async def coding(task: Task, tools: Any = None) -> dict[str, Any]:
-        await tools.execute(
-            "write_file", {"file_path": "solution.py", "content": "VALUE = 1\n"}
-        )
-        return {"summary": "attempt"}
-
-    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
-    orchestrator.review_agent.run = AsyncMock(
-        return_value={"approved": True, "comments": [], "summary": "Approved"}
-    )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={
-            "passed": False,
-            "findings": [
-                {"severity": "BLOCKER", "description": "Command injection in exec path"}
-            ],
-            "summary": "Rejected",
-        }
-    )
-    run_tests = AsyncMock()
-    monkeypatch.setattr(
-        "src.orchestrator.graph._run_static_checks",
-        AsyncMock(side_effect=lambda tools, commands, timeout: _passing_static(commands)),
-    )
-    monkeypatch.setattr("src.orchestrator.graph._run_tests", run_tests)
-
-    result = await orchestrator.run(Task(title="Unsafe", description="Add exec"))
-
-    assert result["status"] == "blocked"
-    assert "Command injection" in result["error"]
-    # Verification never ran: the run stopped at the security gate.
-    run_tests.assert_not_awaited()

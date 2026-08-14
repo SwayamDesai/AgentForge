@@ -35,9 +35,6 @@ def _orchestrator(root: Path, retries: int = 0, **overrides: Any) -> Orchestrato
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     return orchestrator
 
 
@@ -486,9 +483,6 @@ async def test_a_spec_authored_test_does_not_block_verified_memory(
     )
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
-    )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
     )
     orchestrator.spec_agent.run = AsyncMock(side_effect=_spec_writer())
 

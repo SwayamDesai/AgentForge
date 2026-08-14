@@ -133,9 +133,6 @@ async def test_repair_attempt_preserves_task_and_workspace_identity(
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "No findings"}
-    )
 
     async def static_checks(
         tools: Any, commands: list[str], timeout: int

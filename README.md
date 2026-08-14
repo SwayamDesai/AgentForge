@@ -10,7 +10,7 @@ The rebuild uses a hierarchical supervisor-worker state machine:
 
 ```text
 spec (failing test) -> code -> observed diff -> static checks
-     -> review (advisory) -> container test -> risk gate -> complete
+     -> review (advisory) -> container test -> complete
                     ^                              |
                     +-------- bounded repair ------+
 ```
@@ -23,8 +23,8 @@ requested behavior is verified, not that no gate objected. An underspecified tas
 returned instead of guessed at. Deterministic checks then run before any model
 review, so a change that does not compile is repaired without spending a review
 or security call. Code review is advisory: its findings are recorded as
-unresolved risks rather than vetoing deterministic evidence, while a blocking
-security finding still stops the run. A repair loop
+unresolved risks rather than vetoing deterministic evidence. Security is decided
+by a scanner over the changed files, not by a model opinion. A repair loop
 that reproduces an earlier failure against an identical artifact set is blocked
 instead of consuming its remaining attempts, and every run enforces its declared
 wall-clock, model-call, and tool-call budgets at each node boundary.
@@ -44,10 +44,10 @@ Design documents:
 
 The current implementation includes:
 
-- a LangGraph workflow with a deterministic typed plan, a specification gate that authors and observes a failing acceptance test, coding, observed artifact manifests, containerized syntax/lint checks, advisory review with fail-closed blocking security findings, deterministic container testing, and bounded repair with stall detection;
+- a LangGraph workflow with a deterministic typed plan, a specification gate that authors and observes a failing acceptance test, coding, observed artifact manifests, containerized syntax/lint checks, a deterministic bandit security scan, advisory review, deterministic container testing, and bounded repair with stall detection;
 - three independent inference pools (two Groq organizations and NVIDIA NIM) with per-pool token-bucket pacing over tokens-per-minute and requests-per-minute, per-pool circuit breakers, immediate pool switching on rate limits, and repair escalation to the strongest pool;
 - enforced per-run budgets for wall clock, model calls, and tool calls, checked at every node boundary and reported as a blocked run rather than an internal failure;
-- structural risk tiering by sensitive path tokens, deletions, and change size, with a signed one-use human approval required before a risky change completes and an opt-in review skip for trivial ones;
+- structural risk tiering by sensitive path tokens, deletions, and change size, recorded on the result, with an opt-in review skip for trivial changes;
 - repair attempts that continue the implementer's bounded conversation instead of restarting it, so a retry reacts to the new failure rather than rediscovering the repository;
 - reuse of a previously verified test command for the same repository revision, re-validated against command policy because recalled memory is advisory;
 - immutable task/repository/revision identity and Pydantic-validated terminal decisions;

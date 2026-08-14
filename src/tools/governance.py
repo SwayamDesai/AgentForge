@@ -192,7 +192,10 @@ CONTRACTS: dict[str, ToolContract] = {
     ),
     "run_command": ToolContract(
         name="run_command",
-        description="Run an allowlisted Python verification command in Docker.",
+        description=(
+            "Run an allowlisted Python verification command in Docker "
+            "(pytest, ruff, mypy, bandit)."
+        ),
         effect=ToolEffect.EXECUTE,
         arguments_model=RunCommandArgs,
     ),
@@ -849,7 +852,7 @@ def command_policy_error(command: str) -> str | None:
     if not tokens:
         return "Command is empty"
     executable = tokens[0].rsplit("/", 1)[-1]
-    if executable in {"pytest", "ruff", "mypy", "pyright"}:
+    if executable in {"pytest", "ruff", "mypy", "pyright", "bandit"}:
         return None
     if executable in {"python", "python3"}:
         if len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] in {

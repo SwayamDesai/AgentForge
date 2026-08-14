@@ -93,10 +93,6 @@ async def test_failed_static_check_repairs_without_spending_a_review_call(
         events.append("review")
         return {"approved": True, "comments": [], "summary": "Approved"}
 
-    async def security(task: Task) -> dict[str, Any]:
-        events.append("security")
-        return {"passed": True, "findings": [], "summary": "Passed"}
-
     static_results = [
         _static_result(
             success=False,
@@ -110,6 +106,8 @@ async def test_failed_static_check_repairs_without_spending_a_review_call(
     async def static_checks(
         tools: Any, commands: list[str], timeout: int
     ) -> dict[str, Any]:
+        if any("bandit" in command for command in commands):
+            return _static_result(commands=commands)
         events.append("checks")
         return {**static_results.pop(0), "commands": commands}
 
@@ -119,7 +117,6 @@ async def test_failed_static_check_repairs_without_spending_a_review_call(
 
     orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
     orchestrator.review_agent.run = AsyncMock(side_effect=review)
-    orchestrator.security_agent.run = AsyncMock(side_effect=security)
     monkeypatch.setattr("src.orchestrator.graph._run_static_checks", static_checks)
     monkeypatch.setattr("src.orchestrator.graph._run_tests", tests)
 
@@ -135,7 +132,6 @@ async def test_failed_static_check_repairs_without_spending_a_review_call(
         "coding:2",
         "checks",
         "review",
-        "security",
         "test",
     ]
     output = result["final_output"]
@@ -186,14 +182,13 @@ async def test_static_check_failure_text_reaches_the_repair_prompt(
     async def static_checks(
         tools: Any, commands: list[str], timeout: int
     ) -> dict[str, Any]:
+        if any("bandit" in command for command in commands):
+            return _static_result(commands=commands)
         return {**static_results.pop(0), "commands": commands}
 
     orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
-    )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
     )
     monkeypatch.setattr("src.orchestrator.graph._run_static_checks", static_checks)
     monkeypatch.setattr(
@@ -311,8 +306,8 @@ def test_verifier_command_budget_covers_every_deterministic_gate(
     """Each attempt needs a compile check, a lint check and a test command."""
     orchestrator = _orchestrator(tmp_path, retries=3)
 
-    # 4 attempts x 3 commands, plus the specification gate's two observations.
-    assert orchestrator._verifier_command_budget() == 14
+    # 4 attempts x 4 commands, plus the specification gate's two observations.
+    assert orchestrator._verifier_command_budget() == 18
     # A single attempt needs less than the per-agent default, which then wins.
     assert (
         _orchestrator(tmp_path, retries=0)._verifier_command_budget()
@@ -370,3 +365,147 @@ async def test_static_checks_stop_at_the_first_failing_command() -> None:
     assert observation["success"] is False
     assert observation["failed_command"] == "python -m compileall -q a.py"
     assert tools.execute.await_count == 1
+
+
+# ── Deterministic security scanning ───────────────────────────────────────────
+
+
+def test_the_security_scan_targets_only_the_changed_files(tmp_path: Path) -> None:
+    """A repository's pre-existing findings must not block an unrelated change."""
+    from src.orchestrator.graph import _security_scan_plan
+
+    commands = _security_scan_plan(["app/service.py"], Settings(workspace_dir=tmp_path))
+
+    assert commands == ["bandit -q -ll --skip B101 app/service.py"]
+    # B101 is skipped: `assert` in a test file is not a finding.
+    assert "--skip B101" in commands[0]
+
+
+def test_the_security_scan_can_report_without_blocking(tmp_path: Path) -> None:
+    from src.orchestrator.graph import _security_scan_plan
+
+    commands = _security_scan_plan(
+        ["a.py"], Settings(workspace_dir=tmp_path, security_scan_blocking=False)
+    )
+
+    assert "--exit-zero" in commands[0]
+
+
+def test_no_python_change_needs_no_security_scan(tmp_path: Path) -> None:
+    from src.orchestrator.graph import _security_scan_plan, _security_skip_reason
+
+    settings = Settings(workspace_dir=tmp_path)
+    assert _security_scan_plan([], settings) == []
+    assert _security_skip_reason([], [], settings) == "no_changed_python_artifacts"
+    assert (
+        _security_skip_reason([], ["a.py"], Settings(
+            workspace_dir=tmp_path, security_scan_enabled=False
+        ))
+        == "disabled_by_configuration"
+    )
+
+
+def test_the_security_command_satisfies_the_execution_policy() -> None:
+    """The scan runs through the same allowlist as every other command."""
+    from src.tools.governance import command_policy_error
+    from src.orchestrator.graph import _security_scan_plan
+
+    commands = _security_scan_plan(["src/app.py", "src/util.py"], Settings())
+
+    assert commands
+    assert command_policy_error(commands[0]) is None
+
+
+@pytest.mark.asyncio
+async def test_a_security_finding_blocks_completion_and_reaches_the_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security is evidence now: a scanner exit code decides, not an opinion."""
+    orchestrator = _orchestrator(tmp_path, retries=0)
+    orchestrator.planner.plan = AsyncMock(
+        side_effect=lambda task: [
+            step.model_dump(mode="json") for step in _default_plan(task)
+        ]
+    )
+
+    async def coding(task: Task, tools: Any = None, **kwargs: Any) -> dict[str, Any]:
+        await tools.execute(
+            "write_file",
+            {"file_path": "solution.py", "content": "import os\nos.system('ls')\n"},
+        )
+        return {"summary": "done"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    orchestrator.review_agent.run = AsyncMock(
+        return_value={"approved": True, "comments": [], "summary": "Approved"}
+    )
+    run_tests = AsyncMock()
+
+    async def checks(tools: Any, commands: list[str], timeout: int) -> dict[str, Any]:
+        if any("bandit" in command for command in commands):
+            return _static_result(
+                commands=commands,
+                success=False,
+                exit_code=1,
+                stdout="Issue: [B605:start_process_with_a_shell] Severity: High",
+                failed_command=commands[0],
+            )
+        return _static_result(commands=commands)
+
+    monkeypatch.setattr("src.orchestrator.graph._run_static_checks", checks)
+    monkeypatch.setattr("src.orchestrator.graph._run_tests", run_tests)
+
+    result = await orchestrator.run(Task(title="Unsafe", description="run a command"))
+
+    assert result["status"] == "blocked"
+    assert "Security scan failed" in result["error"] or "bandit" in result["error"]
+    # Verification never ran: the deterministic gate stopped it first.
+    run_tests.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_clean_scan_is_recorded_as_required_verified_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator = _orchestrator(tmp_path, retries=0)
+    orchestrator.planner.plan = AsyncMock(
+        side_effect=lambda task: [
+            step.model_dump(mode="json") for step in _default_plan(task)
+        ]
+    )
+
+    async def coding(task: Task, tools: Any = None, **kwargs: Any) -> dict[str, Any]:
+        await tools.execute(
+            "write_file", {"file_path": "solution.py", "content": "VALUE = 1\n"}
+        )
+        return {"summary": "done"}
+
+    orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
+    orchestrator.review_agent.run = AsyncMock(
+        return_value={"approved": True, "comments": [], "summary": "Approved"}
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_static_checks",
+        AsyncMock(side_effect=lambda tools, commands, timeout: _static_result(commands=commands)),
+    )
+    monkeypatch.setattr(
+        "src.orchestrator.graph._run_tests",
+        AsyncMock(side_effect=lambda tools, command, *a, **k: _passing_test(command)),
+    )
+
+    result = await orchestrator.run(Task(title="Clean", description="add a value"))
+
+    assert result["status"] == "completed"
+    output = result["final_output"]
+    security_evidence = next(
+        item for item in output["evidence"] if item["kind"] == "security"
+    )
+    assert security_evidence["result"] == "passed"
+    assert "bandit" in security_evidence["subject"]
+    criterion = next(
+        item
+        for item in output["acceptance_criteria"]
+        if "deterministic security scan" in item["description"]
+    )
+    assert criterion["required"] is True
+    assert criterion["status"] == "verified"

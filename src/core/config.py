@@ -205,8 +205,8 @@ class Settings(BaseSettings):
     run_max_tool_calls: int = Field(default=240, ge=1, le=5_000)
 
     # ── Risk tiering and the human gate ──────────────────────────────────────
-    # A one-line change should not pay for every model gate, and a change to
-    # security-relevant paths should not complete without a person seeing it.
+    # A one-line change should not pay for every model gate.  Tiering also
+    # records which changes touched security-relevant paths.
     risk_tiering_enabled: bool = True
     # Skipping review *removes* a signal, so it is opt-in; the human gate *adds*
     # one, so it is on by default.
@@ -257,7 +257,6 @@ class Settings(BaseSettings):
             "makefile",
         ]
     )
-    human_gate_enabled: bool = True
 
     # ── Specification gate (task-specific acceptance test) ───────────────────
     # Turns "did no gate object?" into "is the requested behavior verified?".
@@ -266,6 +265,10 @@ class Settings(BaseSettings):
 
     # ── Deterministic static checks (run before model review) ────────────────
     static_check_enabled: bool = True
+    # Security is evidence, not an opinion: a scanner over the changed files
+    # replaces the model that used to give a verdict about them.
+    security_scan_enabled: bool = True
+    security_scan_blocking: bool = True
     static_check_lint_enabled: bool = True
     # Upper bound matches the run_command tool contract, so a configured value
     # can never be rejected as invalid arguments at execution time.

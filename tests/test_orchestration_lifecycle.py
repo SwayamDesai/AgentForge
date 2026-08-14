@@ -131,10 +131,6 @@ async def test_lifecycle_orders_review_before_deterministic_test(
         assert "solution.py" in task.description
         return {"approved": True, "comments": [], "summary": "Approved"}
 
-    async def security(task: Task) -> dict[str, Any]:
-        events.append("security")
-        return {"passed": True, "findings": [], "summary": "Passed"}
-
     async def tests(tools: Any, command: str) -> dict[str, Any]:
         events.append("test")
         return _passing_observation(command)
@@ -147,7 +143,6 @@ async def test_lifecycle_orders_review_before_deterministic_test(
 
     orchestrator.coding_agent.run = AsyncMock(side_effect=coding)
     orchestrator.review_agent.run = AsyncMock(side_effect=review)
-    orchestrator.security_agent.run = AsyncMock(side_effect=security)
     monkeypatch.setattr("src.orchestrator.graph._run_tests", tests)
     monkeypatch.setattr("src.orchestrator.graph._run_static_checks", static_checks)
 
@@ -157,15 +152,15 @@ async def test_lifecycle_orders_review_before_deterministic_test(
     assert events[0] == "coding" and events[-1] == "test"
     # Deterministic checks must run before any model review call.
     assert events.index("checks") < events.index("review")
-    assert events.index("checks") < events.index("security")
     assert events.index("review") < events.index("test")
-    assert events.index("security") < events.index("test")
     output = result["final_output"]
     assert output["terminal_decision"]["status"] == "completed"
     # Every step that ran succeeded; the specification gate is disabled in this
     # suite and is therefore recorded as skipped rather than silently passed.
     by_worker = {step["worker"]: step["status"] for step in output["plan"]}
     assert by_worker["spec"] == "skipped"
+    # Security is now a deterministic scan recorded by the checks step.
+    assert by_worker["security"] == "succeeded"
     assert all(
         status == "succeeded"
         for worker, status in by_worker.items()
@@ -306,9 +301,6 @@ async def test_artifact_change_during_review_invalidates_approval(
         return {"approved": True, "comments": [], "summary": "Approved"}
 
     orchestrator.review_agent.run = AsyncMock(side_effect=mutating_review)
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
 
     result = await orchestrator.run(task)
 
@@ -382,9 +374,6 @@ async def test_test_failure_is_supplied_to_bounded_repair(
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     observations = [
         {
             **_passing_observation(),
@@ -436,9 +425,6 @@ async def test_verification_mutation_blocks_completion(
     orchestrator.coding_agent.run = AsyncMock(side_effect=_write_code)
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
-    )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
     )
     task = Task(title="Mutation", description="Add answer")
 

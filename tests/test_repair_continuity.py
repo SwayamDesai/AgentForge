@@ -39,9 +39,6 @@ def _orchestrator(root: Path, retries: int = 1) -> Orchestrator:
     orchestrator.review_agent.run = AsyncMock(
         return_value={"approved": True, "comments": [], "summary": "Approved"}
     )
-    orchestrator.security_agent.run = AsyncMock(
-        return_value={"passed": True, "findings": [], "summary": "Passed"}
-    )
     return orchestrator
 
 
