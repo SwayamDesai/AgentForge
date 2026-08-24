@@ -75,6 +75,14 @@ class SearchFilesArgs(_Args):
     path: str = Field(default=".", min_length=1, max_length=1_024)
 
 
+class SearchCodeArgs(_Args):
+    pattern: str = Field(min_length=1, max_length=256)
+    path: str = Field(default=".", min_length=1, max_length=1_024)
+    file_glob: str = Field(default="*", min_length=1, max_length=256)
+    regex: bool = False
+    max_results: int = Field(default=50, ge=1, le=200)
+
+
 class RunCommandArgs(_Args):
     command: str = Field(min_length=1, max_length=4_096)
     timeout: int = Field(default=30, ge=1, le=300)
@@ -184,6 +192,17 @@ CONTRACTS: dict[str, ToolContract] = {
         arguments_model=SearchFilesArgs,
         retryable=True,
     ),
+    "search_code": ToolContract(
+        name="search_code",
+        description=(
+            "Search file contents within the task repository and return "
+            "'path:line: text' matches. Prefer this over reading files one by "
+            "one when locating a symbol, error message or call site."
+        ),
+        effect=ToolEffect.READ,
+        arguments_model=SearchCodeArgs,
+        retryable=True,
+    ),
     "write_file": ToolContract(
         name="write_file",
         description="Write one non-protected repository file.",
@@ -279,11 +298,18 @@ _ALLOWED_BY_ACTOR: dict[ToolActor, frozenset[str]] = {
     # The spec author reads widely, writes only its test, and runs a command
     # solely to observe that the test fails.  No destructive or remote tools.
     ToolActor.SPEC: frozenset(
-        {"read_file", "list_directory", "search_files", "write_file", "run_command"}
+        {
+            "read_file",
+            "list_directory",
+            "search_files",
+            "search_code",
+            "write_file",
+            "run_command",
+        }
     ),
     ToolActor.VERIFIER: frozenset({"run_command"}),
     ToolActor.SUPERVISOR_READ: frozenset(
-        {"read_file", "list_directory", "search_files"}
+        {"read_file", "list_directory", "search_files", "search_code"}
     ),
     ToolActor.PLANNER: frozenset(),
     ToolActor.REVIEWER: frozenset(),

@@ -172,7 +172,7 @@ class TestToolRegistry:
     def test_get_schemas_all(self, tmp_path: Path) -> None:
         registry = ToolRegistry(str(tmp_path))
         schemas = registry.get_schemas()
-        assert len(schemas) == 5
+        assert len(schemas) == 6
         for s in schemas:
             assert "name" in s
             assert "description" in s
